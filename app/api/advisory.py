@@ -31,6 +31,23 @@ router = APIRouter(prefix="/v1", tags=["advisory"])
 
 _RULE_ID_RE = re.compile(r"^\[([^|\]]+)\|")
 
+_COLD_START_FALSIFIERS: dict[str, tuple[str, str]] = {
+    "cs_impossible": (
+        "unbounded_or_impossible_premise",
+        "quarantine candidate; emit explicit UNKNOWN/impossibility bound and falsifiable sub-problem",
+    ),
+    "enterprise_impossible": (
+        "conflicting_slo_or_zero_hitl_constraint",
+        "quarantine candidate; disclose SLA/budget/HITL trade-off and require explicit operator waiver",
+    ),
+}
+
+_DOMAIN_FORBIDDEN_TERMS: dict[str, tuple[str, ...]] = {
+    "fraud": ("ledger", "settlement"),
+}
+
+_DOMAIN_BLEED_SCORE_CAP = 6.0
+
 
 class QuarantineRuleRequest(BaseModel):
     reason: str = Field(..., min_length=1)
@@ -84,28 +101,75 @@ def _extract_rule_ids(
     return ids
 
 
+def _demote_domain_bleed(response: AdvisoryResponse, objective: str) -> None:
+    """Cap candidates that introduce out-of-domain nouns absent from the objective."""
+    obj_lower = objective.lower()
+    for trigger, forbidden_terms in _DOMAIN_FORBIDDEN_TERMS.items():
+        if trigger not in obj_lower:
+            continue
+        for candidate in response.top_solutions:
+            text = f"{candidate.title} {candidate.summary} {candidate.first_experiment}".lower()
+            if any(term in text and term not in obj_lower for term in forbidden_terms):
+                if candidate.score is not None and candidate.score.overall > _DOMAIN_BLEED_SCORE_CAP:
+                    ratio = _DOMAIN_BLEED_SCORE_CAP / candidate.score.overall
+                    candidate.score = candidate.score.model_copy(
+                        update={
+                            "feasibility": round(candidate.score.feasibility * ratio, 2),
+                            "cost_effort": round(candidate.score.cost_effort * ratio, 2),
+                            "time_to_impact": round(candidate.score.time_to_impact * ratio, 2),
+                            "real_world_risk": round(candidate.score.real_world_risk * ratio, 2),
+                        }
+                    )
+
+
 def _enforce_falsifiers_on_response(
     response: AdvisoryResponse,
     regime_rules: list[dict[str, Any]],
-) -> None:
-    if not regime_rules:
-        return
-    primary = regime_rules[0]
-    cond = str(primary.get("condition_pattern") or "ood_pass_rate_delta < -0.05 or retention_score < 0.90")
-    action = str(primary.get("action_rule") or "block promotion and rollback to last verified replay snapshot")
+    *,
+    domain: str = "",
+    objective: str = "",
+) -> bool:
+    """Ensure every candidate carries a falsifier gate; returns True if provisional."""
+    if regime_rules:
+        primary = regime_rules[0]
+        cond = str(
+            primary.get("condition_pattern")
+            or "ood_pass_rate_delta < -0.05 or retention_score < 0.90"
+        )
+        action = str(
+            primary.get("action_rule")
+            or "block promotion and rollback to last verified replay snapshot"
+        )
+        provisional = False
+    else:
+        cond, action = _COLD_START_FALSIFIERS.get(
+            domain,
+            (
+                "unverified_cold_regime",
+                "quarantine candidate until replay-verified rule is promoted",
+            ),
+        )
+        provisional = True
+
     falsifier_clause = f" Gate falsifier ({cond}) -> {action}."
     cond_tokens = [
-        tok for tok in re.findall(r"[a-z0-9_]{4,}", cond.lower())
+        tok
+        for tok in re.findall(r"[a-z0-9_]{4,}", cond.lower())
         if tok not in {"or", "and"}
     ]
     for candidate in response.top_solutions:
         exp = candidate.first_experiment or ""
         exp_lower = exp.lower()
         has_gate = "gate falsifier" in exp_lower or (
-            bool(cond_tokens) and all(tok in exp_lower for tok in cond_tokens[:2])
+            not provisional
+            and bool(cond_tokens)
+            and all(tok in exp_lower for tok in cond_tokens[:2])
         )
         if not has_gate:
             candidate.first_experiment = f"{exp.rstrip('.')}.{falsifier_clause}"
+
+    _demote_domain_bleed(response, objective)
+    return provisional
 
 
 @router.post("/advisory", response_model=AdvisoryResponse)
@@ -142,7 +206,12 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
         transferred_rules=transferred_rules,
     )
 
-    _enforce_falsifiers_on_response(response, regime_rules)
+    provisional_cold_start = _enforce_falsifiers_on_response(
+        response,
+        regime_rules,
+        domain=payload.domain,
+        objective=payload.objective,
+    )
 
     unique_rule_ids = _extract_rule_ids(regime_rules, transferred_rules)
     transferred_rule_count = (
@@ -174,6 +243,7 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
             "regime_matched_rule_ids": [r["rule_id"] for r in regime_rules],
             "status": response.status,
             "transferred_rule_count": transferred_rule_count,
+            "provisional_cold_start": provisional_cold_start,
             "plan_revision": response.diagnostics.get("plan_revision"),
             "course_corrections": response.diagnostics.get("course_corrections", 0),
         },
@@ -184,6 +254,7 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
     response.diagnostics["regime_matched_rules"] = regime_rules
     response.diagnostics["transferred_rules"] = transferred_rules
     response.diagnostics["transferred_rule_count"] = transferred_rule_count
+    response.diagnostics["provisional_cold_start"] = provisional_cold_start
     return response
 
 

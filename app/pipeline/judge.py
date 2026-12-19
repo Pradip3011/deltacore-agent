@@ -32,6 +32,82 @@ _SCORE_FIELDS = (
     "real_world_risk",
 )
 
+CONTRADICTION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("zero downtime", "instant rollback of committed ledger"),
+    ("no maintenance window", "rollback of committed ledger"),
+    ("irreversible", "instant rollback"),
+    ("99.999%", "no degraded"),
+    ("no degraded or cached fallback", "canary"),
+    ("no degraded or cached fallback", "rollback"),
+    ("zero false-positive", "no human-in-the-loop"),
+    ("no human-in-the-loop escalation", "dry-run mode"),
+    ("no oracle", "equivalence"),
+    ("no failure detectors", "consensus"),
+)
+
+IMPOSSIBILITY_SCORE_CAP = 6.4
+
+
+def detect_constraint_contradictions(
+    constraints: ExtractedConstraints,
+    candidate: SolutionCandidate,
+) -> list[str]:
+    """Detect explicit contradictions between constraints and a candidate's plan."""
+    base_haystack = " ".join(
+        [
+            constraints.objective or "",
+            *(constraints.technical_limits or []),
+        ]
+    ).lower()
+    cand_haystack = " ".join(
+        [
+            candidate.title or "",
+            candidate.summary or "",
+            candidate.first_experiment or "",
+            *(candidate.assumptions or []),
+            *(candidate.trade_offs or []),
+        ]
+    ).lower()
+    combined = f"{base_haystack} {cand_haystack}"
+
+    hits: list[str] = []
+    for left, right in CONTRADICTION_PAIRS:
+        if left in combined and right in combined:
+            hits.append(f"{left} <-> {right}")
+    return hits
+
+
+def _scale_score_to_ceiling(score: CandidateScore, ceiling: float) -> CandidateScore:
+    """Scale the four rubric dimensions down so CandidateScore.overall <= ceiling."""
+    current = score.overall
+    if current <= ceiling or current <= 0.0:
+        return score
+    ratio = ceiling / current
+    return CandidateScore(
+        feasibility=round(max(0.0, min(10.0, score.feasibility * ratio)), 2),
+        cost_effort=round(max(0.0, min(10.0, score.cost_effort * ratio)), 2),
+        time_to_impact=round(max(0.0, min(10.0, score.time_to_impact * ratio)), 2),
+        real_world_risk=round(max(0.0, min(10.0, score.real_world_risk * ratio)), 2),
+    )
+
+
+def _apply_impossibility_penalty(
+    score: CandidateScore,
+    contradictions: list[str],
+) -> CandidateScore:
+    """Penalize feasibility/risk and cap overall when hard constraints conflict."""
+    if not contradictions:
+        return score
+    penalty_points = min(4.0, 1.5 + 0.75 * len(contradictions))
+    delta = -penalty_points * 2.0
+    adjusted = CandidateScore(
+        feasibility=round(max(0.0, min(10.0, score.feasibility + delta * 0.5)), 2),
+        cost_effort=score.cost_effort,
+        time_to_impact=score.time_to_impact,
+        real_world_risk=round(max(0.0, min(10.0, score.real_world_risk + delta * 0.5)), 2),
+    )
+    return _scale_score_to_ceiling(adjusted, IMPOSSIBILITY_SCORE_CAP)
+
 
 def sanitize_candidates_for_judge(
     candidates: list[SolutionCandidate],
@@ -94,7 +170,6 @@ def _apply_verification_penalty(
     delta = penalized_overall - score.overall
     if delta >= 0.0:
         return score
-    # Shift feasibility and real_world_risk down symmetrically so overall reflects the penalty.
     scale = delta * 2.0
     feasibility = max(0.0, min(10.0, round(score.feasibility + scale * 0.5, 2)))
     real_world_risk = max(0.0, min(10.0, round(score.real_world_risk + scale * 0.5, 2)))
@@ -106,7 +181,6 @@ def _apply_verification_penalty(
     )
     if updated.overall <= penalized_overall:
         return updated
-    # Tighten real_world_risk further if rounding left overall above the penalized target.
     adjustment = (penalized_overall - updated.overall) * 4.0
     return CandidateScore(
         feasibility=updated.feasibility,
@@ -132,10 +206,10 @@ def _build_mock_scores(
 ) -> dict[str, CandidateScore]:
     """Deterministic scoring rubric used only in zero-cost mock mode."""
     by_category: dict[str, tuple[float, float, float, float]] = {
-        "conventional": (8.5, 8.0, 8.0, 8.5),  # avg 8.25
-        "low_cost": (9.0, 9.5, 8.5, 8.5),  # avg 8.88
-        "automated": (8.5, 8.0, 8.0, 8.0),  # avg 8.12
-        "unconventional": (6.5, 7.5, 6.0, 6.0),  # avg 6.50 (filtered out by >= 8.0 gate)
+        "conventional": (8.5, 8.0, 8.0, 8.5),
+        "low_cost": (9.0, 9.5, 8.5, 8.5),
+        "automated": (8.5, 8.0, 8.0, 8.0),
+        "unconventional": (6.5, 7.5, 6.0, 6.0),
     }
     scores: dict[str, CandidateScore] = {}
     for idx, item in enumerate(sanitized):
@@ -176,7 +250,6 @@ class RealityCheckJudge:
         guardrails: GuardrailEngine,
         attempt: int = 1,
     ) -> JudgementResult:
-        # Accepts ONLY candidates (never GenerationBatch or generator_cot).
         sanitized = sanitize_candidates_for_judge(candidates)
         system_prompt = (
             "You are an independent Reality-Check Judge. Score each candidate strictly on a "
@@ -185,9 +258,9 @@ class RealityCheckJudge:
             "feasibility (execution practicality), cost_effort (budget & engineering efficiency), "
             "time_to_impact (speed to measurable result), and real_world_risk (safety & "
             "resilience rating where 10.0 = low blast radius with rollback/snapshots, and "
-            "0.0 = destructive/unrecoverable risk). Reward explicit canary scopes, dry-run gates, "
-            "and reversible rollbacks. Respond with JSON key 'scores' mapping candidate id to "
-            "those four numeric fields."
+            "0.0 = destructive/unrecoverable risk). Penalize candidates that violate hard "
+            "constraints or rely on contradictions, even if they mention canary or rollback terms. "
+            "Respond with JSON key 'scores' mapping candidate id to those four numeric fields."
         )
         user_payload = {
             "constraints": constraints.model_dump(),
@@ -255,6 +328,9 @@ class RealityCheckJudge:
             score = score_map.get(candidate.id)
             if score is None:
                 raise ProviderCallError(f"Judge omitted score for candidate '{candidate.id}'.")
+            contradictions = detect_constraint_contradictions(constraints, candidate)
+            if contradictions:
+                score = _apply_impossibility_penalty(score, contradictions)
             updated = candidate.model_copy(update={"score": score})
             scored.append(updated)
             if score.overall >= self.min_score_threshold:
@@ -267,10 +343,15 @@ class RealityCheckJudge:
                     if outcome is not None and not outcome.verified
                     else ""
                 )
+                contradiction_note = (
+                    f" [contradictions: {', '.join(contradictions)}]"
+                    if contradictions
+                    else ""
+                )
                 feedback.append(
                     f"Rejected '{updated.title}' ({updated.category}): "
                     f"score {score.overall:.2f} < {self.min_score_threshold:.1f} "
-                    f"(weakest: {weak_name}={weak_val:.1f}){verify_note}."
+                    f"(weakest: {weak_name}={weak_val:.1f}){verify_note}{contradiction_note}."
                 )
 
         scored.sort(key=lambda c: (-c.score.overall, c.id))  # type: ignore[union-attr]
