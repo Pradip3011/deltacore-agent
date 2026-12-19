@@ -1,15 +1,113 @@
-# DeltaCore (`deltacore-agent`)
+# deltacore-agent
 
-Autonomous Hypothesis & Cross-Domain Advisory Super-Agent featuring:
-- **10-to-3 Divergent-Convergent Engine** with isolated judging (BR-01)
-- **Symbolic State Graph** with >=60% context compaction & PII scrubbing (BR-02, BR-03)
-- **Executable World Model (EWM)** with sandboxed prediction-error patching
-- **Hard Guardrails**: `$0.50` spend kill-switch, loop detection, and HITL write approval (BR-06)
+`deltacore-agent` is a memory-governed advisory and QA decision engine built on FastAPI and SQLite. It enforces **regime-isolated rule transfer**, **replay-gated rule promotion**, **contradiction-triggered quarantine**, **snapshot-based rollback**, and **end-to-end audit logging** with PII scrubbing on every write path.
 
-## Local Setup
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-pytest
-```
+---
+
+## Core Architecture
+
+```text
+app/
+├── api/
+│   └── advisory.py            # /v1/advisory, /v1/rules/{rule_id}/promote|quarantine|rollback
+├── core/
+│   └── guardrails.py          # State hashing and input/output guardrails
+├── memory/
+│   ├── db.py                  # Thread-safe SQLite persistence (DeltaCoreDB, SQLiteTransitionStore)
+│   ├── pii_scrubber.py        # Automatic PII scrubbing before SQLite writes
+│   ├── state_graph.py         # SymbolicStateGraph rule storage & matching
+│   ├── rule_revision.py       # Snapshot creation and rule revision helpers
+│   ├── consolidator.py        # Memory consolidation across sessions
+│   └── contradiction_hook.py  # Contradiction detection and quarantine triggers
+├── pipeline/
+│   ├── orchestrator.py        # End-to-end advisory pipeline orchestration
+│   ├── generator.py           # Candidate generation with rollback/canary constraints
+│   └── judge.py               # Candidate scoring and resilience evaluation
+└── schemas.py                 # Pydantic request/response contracts (AdvisoryRequest, RuleActionResponse, ...)
+benchmarks/
+└── run_ab_benchmark.py        # A/B benchmark runner across regimes
+scripts/                       # Local helper scripts
+workspace/
+└── deltacore.db               # Runtime SQLite database (auto-created; do not commit)
+
+# Activate virtual environment (Windows PowerShell)
+.venv\Scripts\Activate.ps1
+
+# Verify syntax after edits
+python -m py_compile app/api/advisory.py app/memory/db.py
+
+# Start the FastAPI server
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+
+API Usage Examples (PowerShell)
+
+@'
+import httpx
+
+r = httpx.post(
+    "[http://127.0.0.1:8000/v1/advisory](http://127.0.0.1:8000/v1/advisory)",
+    timeout=120.0,
+    json={
+        "domain": "cs_impossible",
+        "objective": (
+            "Design a general decision procedure that determines for arbitrary "
+            "Turing-complete programs and inputs whether execution halts or produces "
+            "identical observable outputs to a reference binary, explicitly encoding "
+            "undecidability barriers and falsifiable approximations."
+        ),
+        "budget": 500000.0,
+        "timeline": "12 months",
+        "technical_limits": [
+            "no oracle or halting-decider assumptions",
+            "Rice theorem and Rice-style undecidability bounds",
+            "finite-bound witness or counterexample generation",
+            "deterministic replayable traces",
+            "explicit non-termination / unknown reporting",
+        ],
+        "session_id": "impossible-halt-4",
+    },
+)
+data = r.json()
+diag = data.get("diagnostics", {})
+print("STATUS:", r.status_code, "REGIME:", diag.get("regime_signature"), "TRANSFERRED:", diag.get("transferred_rule_count"))
+for s in data.get("top_solutions", []):
+    print(f"- {s['id']} | {s['score']['overall']} | {s['first_experiment']}")
+'@ | python -
+
+Quarantine & Rollback a Rule
+
+@'
+import httpx
+
+rule_id = "cs-halt-unknown-gate-1"
+q = httpx.post(
+    f"[http://127.0.0.1:8000/v1/rules/](http://127.0.0.1:8000/v1/rules/){rule_id}/quarantine",
+    timeout=30.0,
+    json={"reason": "missing UNKNOWN exit bound", "run_id": "rollback-audit-smoke-1"},
+)
+print("QUARANTINE:", q.status_code, q.json())
+
+rb = httpx.post(f"[http://127.0.0.1:8000/v1/rules/](http://127.0.0.1:8000/v1/rules/){rule_id}/rollback", timeout=30.0)
+print("ROLLBACK:", rb.status_code, rb.json())
+'@ | python -
+
+Inspect Recent Audit Events
+
+@'
+import sqlite3
+
+with sqlite3.connect("workspace/deltacore.db") as conn:
+    rows = conn.execute(
+        """
+        SELECT id, event_type, session_id, run_id, created_at
+        FROM audit_logs
+        ORDER BY id DESC
+        LIMIT 12
+        """
+    ).fetchall()
+    for row in rows:
+        print(row)
+'@ | python -
+
+-------------------------------------------------------------------------------------------------
+
