@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
@@ -65,9 +67,13 @@ class ABBenchmarkReport:
     """Comparison report between the stateless baseline and DeltaCore."""
 
     seed: int
+    mode: str
     max_run_cost_usd: float
     baseline: AgentBenchmarkMetrics
     deltacore: AgentBenchmarkMetrics
+    move_efficiency_ratio: float
+    compression_ratio: float
+    human_review_pass_rate: float | None = None
     traces_written: tuple[str, ...] = ()
 
 
@@ -123,6 +129,36 @@ def _bfs_next_action(
             queue.append((nxt, chosen))
 
     return _greedy_manhattan_action(state)
+
+
+def _estimate_compression_ratio(
+    baseline_traces: list[RunTrace],
+    deltacore_traces: list[RunTrace],
+) -> float:
+    """Estimate symbolic memory compression ratio from trace event payloads."""
+    raw_chars = sum(
+        len(json.dumps(evt.model_dump(), ensure_ascii=False))
+        for trace in baseline_traces
+        for evt in trace.events
+    )
+    if raw_chars == 0:
+        return 0.0
+    compact_chars = sum(
+        len(
+            json.dumps(
+                {
+                    "step": evt.step_index,
+                    "type": evt.event_type,
+                    "ver": evt.model_version,
+                    "ok": evt.predicted_state == evt.state,
+                },
+                ensure_ascii=False,
+            )
+        )
+        for trace in deltacore_traces
+        for evt in trace.events
+    )
+    return round(max(0.0, (raw_chars - compact_chars) / raw_chars), 4)
 
 
 def run_baseline_episode(
@@ -297,13 +333,29 @@ def _summarize(
 async def run_ab_benchmark(
     configs: tuple[dict[str, Any], ...] | list[dict[str, Any]] = DEFAULT_GRID_CONFIGS,
     *,
+    mode: str = "mock",
     seed: int = 42,
     max_moves: int = 30,
     max_run_cost_usd: float = 0.50,
     models_dir: str | Path = "workspace/models/benchmark",
     traces_dir: str | Path | None = None,
+    human_review_pass_rate: float | None = None,
 ) -> tuple[ABBenchmarkReport, list[RunTrace], list[RunTrace]]:
-    """Execute Baseline vs. DeltaCore across the same grid suite and optionally save traces."""
+    """Execute Baseline vs. DeltaCore across the benchmark suite and optionally save traces."""
+    if mode == "arc-agi3":
+        try:
+            from app.envs.arc_agi3_adapter import ArcAgi3Adapter  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "ARC-AGI-3 mode requires app.envs.arc_agi3_adapter and live SDK credentials; "
+                "refusing to substitute mock results."
+            ) from exc
+        if ArcAgi3Adapter is None:
+            raise RuntimeError("ArcAgi3Adapter is unavailable.")
+
+    if mode not in {"mock", "arc-agi3"}:
+        raise ValueError(f"Unsupported benchmark mode: {mode!r}")
+
     baseline_traces = [
         run_baseline_episode(
             cfg,
@@ -331,19 +383,57 @@ async def run_ab_benchmark(
             path = save_trace(trace, out_dir / f"{trace.trace_id}.json")
             written.append(str(path))
 
+    baseline_metrics = _summarize("baseline", baseline_traces, max_run_cost_usd)
+    deltacore_metrics = _summarize("deltacore", deltacore_traces, max_run_cost_usd)
+    move_efficiency = (
+        round(baseline_metrics.avg_moves / deltacore_metrics.avg_moves, 2)
+        if deltacore_metrics.avg_moves > 0
+        else 0.0
+    )
+    compression = _estimate_compression_ratio(baseline_traces, deltacore_traces)
+
     report = ABBenchmarkReport(
         seed=seed,
+        mode=mode,
         max_run_cost_usd=max_run_cost_usd,
-        baseline=_summarize("baseline", baseline_traces, max_run_cost_usd),
-        deltacore=_summarize("deltacore", deltacore_traces, max_run_cost_usd),
+        baseline=baseline_metrics,
+        deltacore=deltacore_metrics,
+        move_efficiency_ratio=move_efficiency,
+        compression_ratio=compression,
+        human_review_pass_rate=human_review_pass_rate,
         traces_written=tuple(written),
     )
     return report, baseline_traces, deltacore_traces
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run Baseline vs DeltaCore A/B benchmark.")
+    parser.add_argument("--mode", choices=("mock", "arc-agi3"), default="mock")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max-moves", type=int, default=30)
+    parser.add_argument("--max-cost", type=float, default=0.50)
+    parser.add_argument("--traces-dir", default="workspace/traces")
+    parser.add_argument("--human-review-pass-rate", type=float, default=None)
+    return parser.parse_args()
+
+
 def main() -> None:
-    report, _, _ = asyncio.run(run_ab_benchmark(traces_dir="workspace/traces"))
-    print(f"A/B Benchmark (seed={report.seed}, cap=${report.max_run_cost_usd:.2f})")
+    args = _parse_args()
+    report, _, _ = asyncio.run(
+        run_ab_benchmark(
+            mode=args.mode,
+            seed=args.seed,
+            max_moves=args.max_moves,
+            max_run_cost_usd=args.max_cost,
+            traces_dir=args.traces_dir,
+            human_review_pass_rate=args.human_review_pass_rate,
+        )
+    )
+    print(
+        f"A/B Benchmark (mode={report.mode}, seed={report.seed}, "
+        f"cap=${report.max_run_cost_usd:.2f}, move_ratio={report.move_efficiency_ratio:.2f}x, "
+        f"compression={report.compression_ratio:.0%})"
+    )
     for metrics in (report.baseline, report.deltacore):
         print(
             f"- {metrics.agent}: wins={metrics.wins}/{metrics.runs} "

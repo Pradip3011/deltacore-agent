@@ -1,4 +1,4 @@
-"""Cross-session rule transfer and >= 60% context compaction via symbolic rules."""
+"""Cross-session rule transfer, replay promotion gates, and >= 60% context compaction via symbolic rules."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
-from app.memory.db import DeltaCoreDB, utc_now_iso
+from app.memory.db import DeltaCoreDB, SQLiteTransitionStore, compute_regime_signature, utc_now_iso
 
 
 @dataclass(frozen=True)
@@ -15,11 +15,27 @@ class CompactionResult:
     """Compact symbolic representation and measured byte-level reduction ratio."""
 
     domain: str
+    regime_signature: str
     active_rules: list[dict[str, Any]]
     compacted_payload: dict[str, Any]
     raw_chars: int
     compacted_chars: int
     reduction_ratio: float
+
+
+@dataclass(frozen=True)
+class ReplayGateResult:
+    """Outcome of replaying a candidate rule against historical transitions."""
+
+    rule_id: str
+    promoted: bool
+    previous_status: str
+    new_status: str
+    matched_transitions: int
+    failed_transitions: int
+    pass_rate: float
+    reason: str
+    evidence_ids: list[str]
 
 
 class SymbolicStateGraph:
@@ -37,6 +53,8 @@ class SymbolicStateGraph:
         confidence: float = 0.85,
         source_session_id: str | None = None,
         rule_id: str | None = None,
+        regime_signature: str = "global",
+        evidence_ids: list[str] | None = None,
     ) -> str:
         """Persist or replace a verified symbolic rule after PII scrubbing."""
         if not 0.0 <= confidence <= 1.0:
@@ -47,22 +65,38 @@ class SymbolicStateGraph:
         clean_domain = self.db.scrub_text(domain.strip())
         clean_cond = self.db.scrub_text(condition_pattern.strip())
         clean_action = self.db.scrub_text(action_rule.strip())
+        clean_regime = self.db.scrub_text((regime_signature or "global").strip())
+        evidence_json = self.db.scrub_and_dump(evidence_ids or [])
 
         with self.db.connection() as conn:
+            existing = conn.execute(
+                "SELECT * FROM rules WHERE rule_id = ?",
+                (rid,),
+            ).fetchone()
+            snapshot_json = (
+                json.dumps(dict(existing), ensure_ascii=False, sort_keys=True)
+                if existing is not None
+                else None
+            )
             conn.execute(
                 """
                 INSERT INTO rules (
                     rule_id, domain, condition_pattern, action_rule,
                     confidence, status, success_count, failure_count,
-                    source_session_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', 0, 0, ?, ?, ?)
+                    source_session_id, regime_signature, quarantine_reason,
+                    evidence_ids_json, rollback_snapshot_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'active', 0, 0, ?, ?, NULL, ?, ?, ?, ?)
                 ON CONFLICT(rule_id) DO UPDATE SET
                     domain = excluded.domain,
                     condition_pattern = excluded.condition_pattern,
                     action_rule = excluded.action_rule,
                     confidence = excluded.confidence,
                     status = 'active',
-                    source_session_id = excluded.source_session_id,
+                    source_session_id = COALESCE(excluded.source_session_id, rules.source_session_id),
+                    regime_signature = excluded.regime_signature,
+                    quarantine_reason = NULL,
+                    evidence_ids_json = excluded.evidence_ids_json,
+                    rollback_snapshot_json = excluded.rollback_snapshot_json,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -72,13 +106,21 @@ class SymbolicStateGraph:
                     clean_action,
                     confidence,
                     source_session_id,
+                    clean_regime,
+                    evidence_json,
+                    snapshot_json,
                     now,
                     now,
                 ),
             )
         self.db.log_audit(
             "rule_recorded",
-            {"rule_id": rid, "domain": clean_domain, "confidence": confidence},
+            {
+                "rule_id": rid,
+                "domain": clean_domain,
+                "regime_signature": clean_regime,
+                "confidence": confidence,
+            },
             session_id=source_session_id,
         )
         return rid
@@ -88,37 +130,244 @@ class SymbolicStateGraph:
             row = conn.execute("SELECT * FROM rules WHERE rule_id = ?", (rule_id,)).fetchone()
         return dict(row) if row is not None else None
 
+    def list_candidates(
+        self,
+        *,
+        domain: str | None = None,
+        regime_signature: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List unpromoted candidate rules awaiting replay verification."""
+        clauses = ["status = 'candidate'"]
+        params: list[Any] = []
+        if domain is not None:
+            clauses.append("domain = ?")
+            params.append(domain.strip())
+        if regime_signature is not None:
+            clauses.append("regime_signature = ?")
+            params.append(regime_signature.strip())
+        where_sql = " AND ".join(clauses)
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM rules WHERE {where_sql} ORDER BY updated_at DESC",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def replay_and_promote_candidate(
+        self,
+        rule_id: str,
+        *,
+        env_id: str,
+        min_support: int = 3,
+        min_pass_rate: float = 1.0,
+        promoted_confidence: float | None = None,
+        run_id: str | None = None,
+    ) -> ReplayGateResult:
+        """Replay a candidate rule against stored transitions before promoting to 'active'.
+
+        Promotion requires:
+        - Existing rule with status == 'candidate'
+        - At least `min_support` transitions in `env_id` matching both regime_signature and action_rule
+        - pass_rate >= `min_pass_rate` (transitions where next_state.get('failed') is falsy)
+        """
+        rule = self.get_rule(rule_id)
+        if rule is None:
+            raise ValueError(f"Rule not found: {rule_id!r}")
+
+        prev_status = str(rule["status"])
+        if prev_status != "candidate":
+            return ReplayGateResult(
+                rule_id=rule_id,
+                promoted=False,
+                previous_status=prev_status,
+                new_status=prev_status,
+                matched_transitions=0,
+                failed_transitions=0,
+                pass_rate=0.0,
+                reason=f"Rule status is '{prev_status}', expected 'candidate'.",
+                evidence_ids=[],
+            )
+
+        store = SQLiteTransitionStore(self.db, env_id=env_id)
+        transitions = store.get_all_transitions()
+        target_regime = str(rule.get("regime_signature") or "global")
+        target_action = str(rule["action_rule"]).strip()
+
+        matched = 0
+        failed = 0
+        replay_evidence: list[str] = []
+
+        for idx, item in enumerate(transitions):
+            state = item.get("state") or {}
+            action = str(item.get("action") or "").strip()
+            limits = state.get("technical_limits")
+            tx_regime = compute_regime_signature(limits if isinstance(limits, list) else None)
+            if tx_regime != target_regime or action != target_action:
+                continue
+
+            matched += 1
+            next_state = item.get("next_state") or {}
+            if bool(next_state.get("failed")):
+                failed += 1
+                replay_evidence.append(f"replay_fail:{env_id}:{idx}")
+            else:
+                replay_evidence.append(f"replay_ok:{env_id}:{idx}")
+
+        pass_rate = 0.0 if matched == 0 else (matched - failed) / matched
+        passed = matched >= max(1, min_support) and pass_rate >= min_pass_rate
+
+        if not passed:
+            reason = (
+                f"Replay gate rejected: matched={matched} (min={min_support}), "
+                f"failed={failed}, pass_rate={pass_rate:.2f} (min={min_pass_rate:.2f})."
+            )
+            self.db.log_audit(
+                "candidate_replay_rejected",
+                {
+                    "rule_id": rule_id,
+                    "env_id": env_id,
+                    "matched_transitions": matched,
+                    "failed_transitions": failed,
+                    "pass_rate": round(pass_rate, 4),
+                    "reason": reason,
+                },
+                run_id=run_id,
+                session_id=env_id,
+            )
+            return ReplayGateResult(
+                rule_id=rule_id,
+                promoted=False,
+                previous_status=prev_status,
+                new_status=prev_status,
+                matched_transitions=matched,
+                failed_transitions=failed,
+                pass_rate=round(pass_rate, 4),
+                reason=reason,
+                evidence_ids=replay_evidence,
+            )
+
+        now = utc_now_iso()
+        new_conf = (
+            float(promoted_confidence)
+            if promoted_confidence is not None
+            else float(rule["confidence"])
+        )
+        existing_evidence = json.loads(rule.get("evidence_ids_json") or "[]")
+        merged_evidence = list(dict.fromkeys(existing_evidence + replay_evidence))
+        snapshot_json = json.dumps(rule, ensure_ascii=False, sort_keys=True)
+
+        with self.db.connection() as conn:
+            conn.execute(
+                """
+                UPDATE rules
+                SET status = 'active',
+                    confidence = ?,
+                    evidence_ids_json = ?,
+                    rollback_snapshot_json = ?,
+                    updated_at = ?
+                WHERE rule_id = ?
+                """,
+                (
+                    new_conf,
+                    self.db.scrub_and_dump(merged_evidence),
+                    snapshot_json,
+                    now,
+                    rule_id,
+                ),
+            )
+
+        reason = (
+            f"Promoted after replay: matched={matched}, failed={failed}, "
+            f"pass_rate={pass_rate:.2f}."
+        )
+        self.db.log_audit(
+            "candidate_promoted_after_replay",
+            {
+                "rule_id": rule_id,
+                "env_id": env_id,
+                "matched_transitions": matched,
+                "failed_transitions": failed,
+                "pass_rate": round(pass_rate, 4),
+                "new_confidence": new_conf,
+            },
+            run_id=run_id,
+            session_id=env_id,
+        )
+        return ReplayGateResult(
+            rule_id=rule_id,
+            promoted=True,
+            previous_status=prev_status,
+            new_status="active",
+            matched_transitions=matched,
+            failed_transitions=failed,
+            pass_rate=round(pass_rate, 4),
+            reason=reason,
+            evidence_ids=merged_evidence,
+        )
+
     def get_active_rules(
         self,
         domain: str,
         *,
         min_confidence: float = 0.4,
         include_global: bool = True,
+        regime_signature: str | None = None,
+        technical_limits: list[str] | tuple[str, ...] | None = None,
         limit: int = 12,
     ) -> list[dict[str, Any]]:
-        """Retrieve active rules for cross-session transfer, ordered by confidence."""
+        """Retrieve active rules for cross-session transfer scoped to the current regime."""
         clean_domain = domain.strip()
         domains = (
             [clean_domain, "global"]
             if include_global and clean_domain != "global"
             else [clean_domain]
         )
-        placeholders = ",".join("?" for _ in domains)
+        target_regime = regime_signature or compute_regime_signature(technical_limits)
+        regimes = (
+            [target_regime, "global"]
+            if include_global and target_regime != "global"
+            else [target_regime]
+        )
+
+        domain_placeholders = ",".join("?" for _ in domains)
+        regime_placeholders = ",".join("?" for _ in regimes)
         query = (
             "SELECT * FROM rules "
-            f"WHERE domain IN ({placeholders}) AND status = 'active' AND confidence >= ? "
-            "ORDER BY confidence DESC, success_count DESC, updated_at DESC "
+            f"WHERE domain IN ({domain_placeholders}) "
+            f"AND regime_signature IN ({regime_placeholders}) "
+            "AND status = 'active' AND confidence >= ? "
+            "ORDER BY CASE WHEN regime_signature = ? THEN 0 ELSE 1 END, "
+            "confidence DESC, success_count DESC, updated_at DESC "
             "LIMIT ?"
         )
+        params: list[Any] = [
+            *domains,
+            *regimes,
+            min_confidence,
+            target_regime,
+            limit,
+        ]
         with self.db.connection() as conn:
-            rows = conn.execute(query, (*domains, min_confidence, limit)).fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
-    def format_brief_for_prompt(self, domain: str, *, max_rules: int = 8) -> list[str]:
-        rules = self.get_active_rules(domain, limit=max_rules)
+    def format_brief_for_prompt(
+        self,
+        domain: str,
+        *,
+        max_rules: int = 8,
+        regime_signature: str | None = None,
+        technical_limits: list[str] | tuple[str, ...] | None = None,
+    ) -> list[str]:
+        rules = self.get_active_rules(
+            domain,
+            regime_signature=regime_signature,
+            technical_limits=technical_limits,
+            limit=max_rules,
+        )
         return [
-            f"[{r['rule_id']}] IF {r['condition_pattern']} -> {r['action_rule']} "
-            f"(conf={r['confidence']:.2f})"
+            f"[{r['rule_id']}|{r.get('regime_signature', 'global')}] "
+            f"IF {r['condition_pattern']} -> {r['action_rule']} (conf={r['confidence']:.2f})"
             for r in rules
         ]
 
@@ -128,12 +377,20 @@ class SymbolicStateGraph:
         *,
         domain: str,
         max_rules: int = 10,
+        regime_signature: str | None = None,
+        technical_limits: list[str] | tuple[str, ...] | None = None,
     ) -> CompactionResult:
         """Replace verbose multi-turn history with active symbolic rules."""
-        rules = self.get_active_rules(domain, limit=max_rules)
+        target_regime = regime_signature or compute_regime_signature(technical_limits)
+        rules = self.get_active_rules(
+            domain,
+            regime_signature=target_regime,
+            limit=max_rules,
+        )
         compact_rules = [
             {
                 "id": r["rule_id"],
+                "regime": r.get("regime_signature", "global"),
                 "if": r["condition_pattern"],
                 "do": r["action_rule"],
                 "c": round(float(r["confidence"]), 2),
@@ -142,6 +399,7 @@ class SymbolicStateGraph:
         ]
         compacted_payload = {
             "domain": domain,
+            "regime_signature": target_regime,
             "turns_compacted": len(raw_history),
             "rules": compact_rules,
         }
@@ -154,6 +412,7 @@ class SymbolicStateGraph:
         ratio = 0.0 if raw_chars == 0 else max(0.0, 1.0 - (compacted_chars / raw_chars))
         return CompactionResult(
             domain=domain,
+            regime_signature=target_regime,
             active_rules=rules,
             compacted_payload=compacted_payload,
             raw_chars=raw_chars,

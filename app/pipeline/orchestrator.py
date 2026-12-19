@@ -1,7 +1,9 @@
-"""Bounded 10-to-3 retry loop (max_retries=3) and fallback handling."""
+"""Bounded 10-to-3 retry loop with transferred rules, planning, and fallback handling."""
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping, Sequence
 from uuid import uuid4
 
 from app.core.guardrails import GuardrailEngine
@@ -9,11 +11,14 @@ from app.core.llm_router import LLMRouter
 from app.pipeline.extractor import ConstraintExtractor
 from app.pipeline.generator import DivergentGenerator
 from app.pipeline.judge import RealityCheckJudge
+from app.pipeline.planner import ExecutionPlan, HierarchicalPlanner
 from app.schemas import AdvisoryRequest, AdvisoryResponse, SolutionCandidate
+
+_RULE_ID_RE = re.compile(r"^\[([^|\]]+)\|")
 
 
 class AdvisoryOrchestrator:
-    """Coordinates Extract -> Generate(10) -> Isolated Judge -> Top-3 with bounded retries."""
+    """Coordinates Extract -> Plan -> Generate(10) -> Isolated Judge -> Top-3 with retries."""
 
     def __init__(
         self,
@@ -23,26 +28,109 @@ class AdvisoryOrchestrator:
         extractor: ConstraintExtractor | None = None,
         generator: DivergentGenerator | None = None,
         judge: RealityCheckJudge | None = None,
+        planner: HierarchicalPlanner | None = None,
         max_retries: int = 3,
         target_top_k: int = 3,
         min_score_threshold: float = 8.0,
     ) -> None:
+        if max_retries < 1:
+            raise ValueError("max_retries must be at least 1.")
+        if target_top_k < 1:
+            raise ValueError("target_top_k must be at least 1.")
         self.router = router
         self.guardrails = guardrails
         self.extractor = extractor or ConstraintExtractor()
         self.generator = generator or DivergentGenerator(router)
         self.judge = judge or RealityCheckJudge(router, min_score_threshold=min_score_threshold)
+        self.planner = planner or HierarchicalPlanner(max_consecutive_failures=2)
         self.max_retries = max_retries
         self.target_top_k = target_top_k
         self.min_score_threshold = min_score_threshold
 
-    async def run(self, payload: AdvisoryRequest, *, run_id: str | None = None) -> AdvisoryResponse:
+    @staticmethod
+    def _build_seed_feedback(transferred_rules: Sequence[str]) -> list[str]:
+        cleaned = [rule.strip() for rule in transferred_rules if rule and rule.strip()]
+        if not cleaned:
+            return []
+        bounded = cleaned[:8]
+        return [f"Transferred verified rule: {rule}" for rule in bounded]
+
+    @staticmethod
+    def _count_transferred_rules(
+        transferred_rules: Sequence[str],
+        seed_feedback: Sequence[str],
+        regime_matched_rules: Sequence[Mapping[str, object]] | None = None,
+    ) -> int:
+        rule_ids: set[str] = set()
+        for rule in regime_matched_rules or ():
+            rid = rule.get("rule_id")
+            if rid:
+                rule_ids.add(str(rid))
+        for item in transferred_rules:
+            if not item or not item.strip():
+                continue
+            match = _RULE_ID_RE.match(item.strip())
+            if match:
+                rule_ids.add(match.group(1).strip())
+        if rule_ids:
+            return len(rule_ids)
+        return max(len(seed_feedback), len(regime_matched_rules or ()))
+
+    @staticmethod
+    def _merge_best_candidate(
+        best_seen: dict[str, SolutionCandidate],
+        candidate: SolutionCandidate,
+    ) -> None:
+        existing = best_seen.get(candidate.id)
+        if existing is None:
+            best_seen[candidate.id] = candidate
+            return
+        new_score = candidate.score.overall if candidate.score is not None else -1.0
+        old_score = existing.score.overall if existing.score is not None else -1.0
+        if new_score > old_score:
+            best_seen[candidate.id] = candidate
+
+    @staticmethod
+    def _plan_diagnostics(plan: ExecutionPlan) -> dict[str, object]:
+        return {
+            "plan_revision": plan.revision,
+            "consecutive_failures": plan.consecutive_failures,
+            "replan_history": list(plan.replan_history),
+            "sub_goals": [
+                {
+                    "id": goal.id,
+                    "title": goal.title,
+                    "strategy": goal.strategy,
+                    "status": goal.status,
+                    "attempts": goal.attempts,
+                }
+                for goal in plan.sub_goals
+            ],
+        }
+
+    async def run(
+        self,
+        payload: AdvisoryRequest,
+        *,
+        run_id: str | None = None,
+        transferred_rules: Sequence[str] = (),
+        regime_matched_rules: Sequence[Mapping[str, object]] | None = None,
+    ) -> AdvisoryResponse:
         active_run_id = run_id or str(uuid4())
         constraints = self.extractor.extract(payload)
+        plan = self.planner.decompose(constraints)
+        active_goal = plan.next_pending()
 
-        rejection_feedback: list[str] = []
+        seed_feedback = self._build_seed_feedback(transferred_rules)
+        transferred_rule_count = self._count_transferred_rules(
+            transferred_rules,
+            seed_feedback,
+            regime_matched_rules,
+        )
+        rejection_feedback: list[str] = list(seed_feedback)
         best_seen: dict[str, SolutionCandidate] = {}
         attempts_run = 0
+        course_corrections = 0
 
         for attempt in range(1, self.max_retries + 1):
             attempts_run = attempt
@@ -76,15 +164,16 @@ class AdvisoryOrchestrator:
             )
 
             for cand in judgement.scored_candidates:
-                existing = best_seen.get(cand.id)
-                if existing is None or (
-                    cand.score is not None
-                    and existing.score is not None
-                    and cand.score.overall > existing.score.overall
-                ):
-                    best_seen[cand.id] = cand
+                self._merge_best_candidate(best_seen, cand)
 
             if len(judgement.passing_candidates) >= self.target_top_k:
+                if active_goal is not None:
+                    plan, _ = self.planner.record_outcome(
+                        plan,
+                        active_goal.id,
+                        success=True,
+                        detail=f"attempt {attempt} cleared threshold",
+                    )
                 top_three = judgement.passing_candidates[: self.target_top_k]
                 total_cost = float(self.guardrails.get_run_cost(active_run_id))
                 return AdvisoryResponse(
@@ -101,15 +190,37 @@ class AdvisoryOrchestrator:
                         "evaluated_candidates": len(judgement.scored_candidates),
                         "passing_count": len(judgement.passing_candidates),
                         "min_score_threshold": self.min_score_threshold,
+                        "transferred_rule_count": transferred_rule_count,
+                        "course_corrections": course_corrections,
                         "judge_isolated": True,
+                        **self._plan_diagnostics(plan),
                     },
                 )
 
-            rejection_feedback = judgement.rejection_feedback
+            if active_goal is not None:
+                plan, replanned = self.planner.record_outcome(
+                    plan,
+                    active_goal.id,
+                    success=False,
+                    detail=f"attempt {attempt} below threshold ({len(judgement.passing_candidates)}/{self.target_top_k})",
+                )
+                if replanned:
+                    course_corrections += 1
+                    active_goal = plan.next_pending()
+
+            rejection_feedback = [
+                *seed_feedback,
+                *judgement.rejection_feedback,
+                *(
+                    [f"Course correction active: {plan.replan_history[-1]}"]
+                    if plan.replan_history
+                    else []
+                ),
+            ]
 
         ranked_fallback = sorted(
             best_seen.values(),
-            key=lambda c: (-(c.score.overall if c.score else 0.0), c.id),
+            key=lambda c: (-(c.score.overall if c.score is not None else -1.0), c.id),
         )[: self.target_top_k]
         passing_in_fallback = sum(
             1
@@ -130,7 +241,10 @@ class AdvisoryOrchestrator:
                 "attempts_run": attempts_run,
                 "passing_count": passing_in_fallback,
                 "min_score_threshold": self.min_score_threshold,
+                "transferred_rule_count": transferred_rule_count,
+                "course_corrections": course_corrections,
                 "fallback_reason": "insufficient_candidates_meeting_threshold",
                 "judge_isolated": True,
+                **self._plan_diagnostics(plan),
             },
         )

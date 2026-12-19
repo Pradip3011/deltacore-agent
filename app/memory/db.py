@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sqlite3
 import threading
@@ -27,6 +28,10 @@ CREATE TABLE IF NOT EXISTS rules (
     success_count INTEGER NOT NULL DEFAULT 0,
     failure_count INTEGER NOT NULL DEFAULT 0,
     source_session_id TEXT,
+    regime_signature TEXT NOT NULL DEFAULT 'global',
+    quarantine_reason TEXT,
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    rollback_snapshot_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -82,9 +87,27 @@ CREATE TABLE IF NOT EXISTS pending_actions (
 );
 """
 
+RULE_COLUMN_MIGRATIONS: dict[str, str] = {
+    "regime_signature": "TEXT NOT NULL DEFAULT 'global'",
+    "quarantine_reason": "TEXT",
+    "evidence_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+    "rollback_snapshot_json": "TEXT",
+}
+
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def compute_regime_signature(constraints: list[str] | tuple[str, ...] | None) -> str:
+    """Deterministic fingerprint for workload/regime constraints (or 'global')."""
+    if not constraints:
+        return "global"
+    normalized = sorted({item.strip().lower() for item in constraints if item and item.strip()})
+    if not normalized:
+        return "global"
+    digest = hashlib.sha256(json.dumps(normalized, ensure_ascii=True).encode("utf-8")).hexdigest()
+    return f"reg_{digest[:16]}"
 
 
 def resolve_sqlite_path(database_url: str) -> str:
@@ -156,6 +179,16 @@ class DeltaCoreDB:
     def init_schema(self) -> None:
         with self.connection() as conn:
             conn.executescript(SCHEMA_SQL)
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(rules)").fetchall()
+            }
+            for col_name, col_ddl in RULE_COLUMN_MIGRATIONS.items():
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE rules ADD COLUMN {col_name} {col_ddl}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rules_domain_regime_status "
+                "ON rules (domain, regime_signature, status)"
+            )
 
     def scrub_and_dump(self, data: Any) -> str:
         scrubbed = self.scrubber.scrub_value(data).value
@@ -239,6 +272,192 @@ class DeltaCoreDB:
                 ),
             )
         return hid
+
+    def upsert_regime_rule(
+        self,
+        *,
+        rule_id: str,
+        domain: str,
+        condition_pattern: str,
+        action_rule: str,
+        regime_signature: str = "global",
+        confidence: float = 0.85,
+        status: str = "active",
+        source_session_id: str | None = None,
+        evidence_ids: list[str] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        evidence_json = self.scrub_and_dump(evidence_ids or [])
+        with self.connection() as conn:
+            existing = conn.execute(
+                "SELECT * FROM rules WHERE rule_id = ?",
+                (rule_id,),
+            ).fetchone()
+            snapshot_json = (
+                json.dumps(dict(existing), ensure_ascii=False, sort_keys=True)
+                if existing is not None
+                else None
+            )
+            conn.execute(
+                """
+                INSERT INTO rules (
+                    rule_id, domain, condition_pattern, action_rule,
+                    confidence, status, success_count, failure_count,
+                    source_session_id, regime_signature, quarantine_reason,
+                    evidence_ids_json, rollback_snapshot_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, NULL, ?, ?, ?, ?)
+                ON CONFLICT(rule_id) DO UPDATE SET
+                    domain = excluded.domain,
+                    condition_pattern = excluded.condition_pattern,
+                    action_rule = excluded.action_rule,
+                    confidence = excluded.confidence,
+                    status = excluded.status,
+                    source_session_id = COALESCE(excluded.source_session_id, rules.source_session_id),
+                    regime_signature = excluded.regime_signature,
+                    quarantine_reason = NULL,
+                    evidence_ids_json = excluded.evidence_ids_json,
+                    rollback_snapshot_json = excluded.rollback_snapshot_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rule_id,
+                    self.scrub_text(domain),
+                    self.scrub_text(condition_pattern),
+                    self.scrub_text(action_rule),
+                    float(confidence),
+                    self.scrub_text(status),
+                    source_session_id,
+                    self.scrub_text(regime_signature or "global"),
+                    evidence_json,
+                    snapshot_json,
+                    now,
+                    now,
+                ),
+            )
+
+    def quarantine_rule(
+        self,
+        rule_id: str,
+        *,
+        reason: str,
+        evidence_ids: list[str] | None = None,
+    ) -> bool:
+        now = utc_now_iso()
+        clean_reason = self.scrub_text(reason)
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM rules WHERE rule_id = ?", (rule_id,)).fetchone()
+            if row is None:
+                return False
+            snapshot_json = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
+            merged_evidence = list(
+                dict.fromkeys(json.loads(row["evidence_ids_json"] or "[]") + (evidence_ids or []))
+            )
+            conn.execute(
+                """
+                UPDATE rules
+                SET status = 'quarantined',
+                    quarantine_reason = ?,
+                    evidence_ids_json = ?,
+                    rollback_snapshot_json = ?,
+                    updated_at = ?
+                WHERE rule_id = ?
+                """,
+                (
+                    clean_reason,
+                    self.scrub_and_dump(merged_evidence),
+                    snapshot_json,
+                    now,
+                    rule_id,
+                ),
+            )
+        return True
+
+    def rollback_rule(
+        self,
+        rule_id: str,
+        *,
+        run_id: str | None = None,
+        session_id: str | None = None,
+    ) -> bool:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT evidence_ids_json, rollback_snapshot_json FROM rules WHERE rule_id = ?",
+                (rule_id,),
+            ).fetchone()
+            if row is None or not row["rollback_snapshot_json"]:
+                return False
+            snap = json.loads(row["rollback_snapshot_json"])
+            current_evidence = json.loads(row["evidence_ids_json"] or "[]")
+            snap_evidence = json.loads(snap.get("evidence_ids_json") or "[]")
+            merged_evidence = list(dict.fromkeys(snap_evidence + current_evidence))
+            conn.execute(
+                """
+                UPDATE rules
+                SET domain = ?,
+                    condition_pattern = ?,
+                    action_rule = ?,
+                    confidence = ?,
+                    status = ?,
+                    success_count = ?,
+                    failure_count = ?,
+                    regime_signature = ?,
+                    quarantine_reason = ?,
+                    evidence_ids_json = ?,
+                    updated_at = ?
+                WHERE rule_id = ?
+                """,
+                (
+                    snap["domain"],
+                    snap["condition_pattern"],
+                    snap["action_rule"],
+                    snap["confidence"],
+                    snap["status"],
+                    snap["success_count"],
+                    snap["failure_count"],
+                    snap.get("regime_signature", "global"),
+                    snap.get("quarantine_reason"),
+                    self.scrub_and_dump(merged_evidence),
+                    now,
+                    rule_id,
+                ),
+            )
+        self.log_audit(
+            "rule_rolled_back",
+            {
+                "rule_id": rule_id,
+                "restored_status": snap["status"],
+                "restored_confidence": snap["confidence"],
+                "regime_signature": snap.get("regime_signature", "global"),
+            },
+            run_id=run_id,
+            session_id=session_id or snap.get("source_session_id"),
+        )
+        return True
+
+    def list_rules_for_regime(
+        self,
+        domain: str,
+        *,
+        regime_signature: str = "global",
+        include_global_fallback: bool = True,
+        statuses: tuple[str, ...] = ("active",),
+    ) -> list[dict[str, Any]]:
+        placeholders = ",".join("?" for _ in statuses)
+        regimes = [regime_signature]
+        if include_global_fallback and regime_signature != "global":
+            regimes.append("global")
+        regime_placeholders = ",".join("?" for _ in regimes)
+        query = (
+            f"SELECT * FROM rules WHERE domain = ? "
+            f"AND regime_signature IN ({regime_placeholders}) "
+            f"AND status IN ({placeholders}) "
+            f"ORDER BY confidence DESC, updated_at DESC"
+        )
+        params: list[Any] = [domain, *regimes, *statuses]
+        with self.connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
 
 
 class SQLiteTransitionStore:

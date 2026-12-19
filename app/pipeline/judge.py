@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
 from app.core.guardrails import GuardrailEngine
 from app.core.llm_router import LLMRequest, LLMRouter, ProviderCallError
+from app.mcp.verifier_tool import LiveVerifierTool, VerificationOutcome
 from app.pipeline.extractor import ExtractedConstraints
 from app.schemas import CandidateScore, SolutionCandidate
 
@@ -81,6 +82,40 @@ def _weakest_dimension(score: CandidateScore) -> tuple[str, float]:
     return min(dimensions, key=lambda item: item[1])
 
 
+def _apply_verification_penalty(
+    score: CandidateScore,
+    outcome: VerificationOutcome,
+    verifier: LiveVerifierTool,
+) -> CandidateScore:
+    """Apply an MCP verification penalty without inventing ungrounded boosts."""
+    if outcome.confidence_penalty <= 0.0:
+        return score
+    penalized_overall = verifier.apply_penalty(score.overall, outcome)
+    delta = penalized_overall - score.overall
+    if delta >= 0.0:
+        return score
+    # Shift feasibility and real_world_risk down symmetrically so overall reflects the penalty.
+    scale = delta * 2.0
+    feasibility = max(0.0, min(10.0, round(score.feasibility + scale * 0.5, 2)))
+    real_world_risk = max(0.0, min(10.0, round(score.real_world_risk + scale * 0.5, 2)))
+    updated = CandidateScore(
+        feasibility=feasibility,
+        cost_effort=score.cost_effort,
+        time_to_impact=score.time_to_impact,
+        real_world_risk=real_world_risk,
+    )
+    if updated.overall <= penalized_overall:
+        return updated
+    # Tighten real_world_risk further if rounding left overall above the penalized target.
+    adjustment = (penalized_overall - updated.overall) * 4.0
+    return CandidateScore(
+        feasibility=updated.feasibility,
+        cost_effort=updated.cost_effort,
+        time_to_impact=updated.time_to_impact,
+        real_world_risk=max(0.0, min(10.0, round(updated.real_world_risk + adjustment, 2))),
+    )
+
+
 @dataclass(frozen=True)
 class JudgementResult:
     """Scored candidates, passing shortlist, and feedback for any rejected candidates."""
@@ -89,6 +124,7 @@ class JudgementResult:
     passing_candidates: list[SolutionCandidate]
     rejection_feedback: list[str]
     cost_usd: Decimal = Decimal("0.00")
+    verification_outcomes: dict[str, VerificationOutcome] = field(default_factory=dict)
 
 
 def _build_mock_scores(
@@ -118,9 +154,18 @@ def _build_mock_scores(
 class RealityCheckJudge:
     """Evaluates candidates in an isolated context with zero Generator CoT visibility."""
 
-    def __init__(self, router: LLMRouter, *, min_score_threshold: float = 8.0) -> None:
+    def __init__(
+        self,
+        router: LLMRouter,
+        *,
+        min_score_threshold: float = 8.0,
+        verifier: LiveVerifierTool | None = None,
+        verification_tool_name: str | None = None,
+    ) -> None:
         self.router = router
         self.min_score_threshold = min_score_threshold
+        self.verifier = verifier
+        self.verification_tool_name = verification_tool_name
 
     async def evaluate(
         self,
@@ -178,6 +223,30 @@ class RealityCheckJudge:
                     f"Judge returned invalid scoring payload: {exc}"
                 ) from exc
 
+        verification_outcomes: dict[str, VerificationOutcome] = {}
+        if self.verifier is not None and self.verification_tool_name:
+            for candidate in candidates:
+                score = score_map.get(candidate.id)
+                if score is None:
+                    raise ProviderCallError(
+                        f"Judge omitted score for candidate '{candidate.id}'."
+                    )
+                outcome = await self.verifier.verify_claim(
+                    self.verification_tool_name,
+                    f"{candidate.title}: {candidate.first_experiment}",
+                    payload={
+                        "category": candidate.category,
+                        "domain": constraints.domain,
+                        "run_id": run_id,
+                    },
+                )
+                verification_outcomes[candidate.id] = outcome
+                score_map[candidate.id] = _apply_verification_penalty(
+                    score,
+                    outcome,
+                    self.verifier,
+                )
+
         scored: list[SolutionCandidate] = []
         passing: list[SolutionCandidate] = []
         feedback: list[str] = []
@@ -192,10 +261,16 @@ class RealityCheckJudge:
                 passing.append(updated)
             else:
                 weak_name, weak_val = _weakest_dimension(score)
+                outcome = verification_outcomes.get(candidate.id)
+                verify_note = (
+                    f" [mcp:{outcome.status} penalty={outcome.confidence_penalty:.2f}]"
+                    if outcome is not None and not outcome.verified
+                    else ""
+                )
                 feedback.append(
                     f"Rejected '{updated.title}' ({updated.category}): "
                     f"score {score.overall:.2f} < {self.min_score_threshold:.1f} "
-                    f"(weakest: {weak_name}={weak_val:.1f})."
+                    f"(weakest: {weak_name}={weak_val:.1f}){verify_note}."
                 )
 
         scored.sort(key=lambda c: (-c.score.overall, c.id))  # type: ignore[union-attr]
@@ -206,4 +281,5 @@ class RealityCheckJudge:
             passing_candidates=passing,
             rejection_feedback=feedback,
             cost_usd=response.cost_usd,
+            verification_outcomes=verification_outcomes,
         )

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+import re
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.core.approval_gate import ApprovalGate
 from app.core.guardrails import GuardrailEngine
 from app.core.llm_router import LLMRouter
-from app.memory.db import DeltaCoreDB
-from app.memory.rule_revision import RuleRevisor
+from app.memory.db import DeltaCoreDB, compute_regime_signature
+from app.memory.rule_revision import RuleNotFoundError, RuleRevisor
 from app.memory.state_graph import SymbolicStateGraph
 from app.pipeline.orchestrator import AdvisoryOrchestrator
 from app.schemas import (
@@ -25,6 +29,84 @@ from app.schemas import (
 
 router = APIRouter(prefix="/v1", tags=["advisory"])
 
+_RULE_ID_RE = re.compile(r"^\[([^|\]]+)\|")
+
+
+class QuarantineRuleRequest(BaseModel):
+    reason: str = Field(..., min_length=1)
+    run_id: str | None = None
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class ReplayPromoteRequest(BaseModel):
+    env_id: str = Field(..., min_length=1)
+    min_support: int = Field(default=3, ge=1)
+    min_pass_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    promoted_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    run_id: str | None = None
+
+
+class RuleActionResponse(BaseModel):
+    rule_id: str
+    status: str
+    regime_signature: str = "global"
+    confidence: float | None = None
+
+
+class ReplayPromoteResponse(BaseModel):
+    rule_id: str
+    promoted: bool
+    previous_status: str
+    new_status: str
+    matched_transitions: int
+    failed_transitions: int
+    pass_rate: float
+    reason: str
+    evidence_ids: list[str]
+
+
+def _extract_rule_ids(
+    regime_rules: list[dict[str, Any]],
+    transferred_rules: list[Any],
+) -> set[str]:
+    ids: set[str] = set()
+    for rule in regime_rules:
+        rid = rule.get("rule_id")
+        if rid:
+            ids.add(str(rid))
+    for item in transferred_rules:
+        if isinstance(item, dict) and item.get("rule_id"):
+            ids.add(str(item["rule_id"]))
+        elif isinstance(item, str):
+            match = _RULE_ID_RE.match(item.strip())
+            if match:
+                ids.add(match.group(1).strip())
+    return ids
+
+
+def _enforce_falsifiers_on_response(
+    response: AdvisoryResponse,
+    regime_rules: list[dict[str, Any]],
+) -> None:
+    if not regime_rules:
+        return
+    primary = regime_rules[0]
+    cond = str(primary.get("condition_pattern") or "ood_pass_rate_delta < -0.05 or retention_score < 0.90")
+    action = str(primary.get("action_rule") or "block promotion and rollback to last verified replay snapshot")
+    falsifier_clause = f" Gate falsifier ({cond}) -> {action}."
+    cond_tokens = [
+        tok for tok in re.findall(r"[a-z0-9_]{4,}", cond.lower())
+        if tok not in {"or", "and"}
+    ]
+    for candidate in response.top_solutions:
+        exp = candidate.first_experiment or ""
+        exp_lower = exp.lower()
+        has_gate = "gate falsifier" in exp_lower or (
+            bool(cond_tokens) and all(tok in exp_lower for tok in cond_tokens[:2])
+        )
+        if not has_gate:
+            candidate.first_experiment = f"{exp.rstrip('.')}.{falsifier_clause}"
+
 
 @router.post("/advisory", response_model=AdvisoryResponse)
 async def create_advisory(payload: AdvisoryRequest, request: Request) -> AdvisoryResponse:
@@ -37,13 +119,37 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
     db: DeltaCoreDB = request.app.state.db
     state_graph: SymbolicStateGraph = request.app.state.state_graph
 
-    transferred_rules = state_graph.format_brief_for_prompt(payload.domain)
+    regime_signature = compute_regime_signature(payload.technical_limits)
+    regime_rules = db.list_rules_for_regime(
+        payload.domain,
+        regime_signature=regime_signature,
+        include_global_fallback=True,
+        statuses=("active",),
+    )
+
+    transferred_rules = state_graph.format_brief_for_prompt(
+        payload.domain,
+        regime_signature=regime_signature,
+        technical_limits=payload.technical_limits,
+    )
     orchestrator = AdvisoryOrchestrator(
         router=llm_router,
         guardrails=guardrails,
         max_retries=active_cfg.max_patch_retries,
     )
-    response = await orchestrator.run(payload)
+    response = await orchestrator.run(
+        payload,
+        transferred_rules=transferred_rules,
+    )
+
+    _enforce_falsifiers_on_response(response, regime_rules)
+
+    unique_rule_ids = _extract_rule_ids(regime_rules, transferred_rules)
+    transferred_rule_count = (
+        len(unique_rule_ids)
+        if unique_rule_ids
+        else max(len(regime_rules), len(transferred_rules))
+    )
 
     for candidate in response.top_solutions:
         db.record_hypothesis(
@@ -53,31 +159,44 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
             category=candidate.category,
             score=candidate.score.overall if candidate.score is not None else None,
             status="shortlisted",
-            metadata={"candidate_id": candidate.id, "title": candidate.title},
+            metadata={
+                "candidate_id": candidate.id,
+                "title": candidate.title,
+                "regime_signature": regime_signature,
+            },
         )
     db.log_audit(
         "advisory_completed",
         {
             "run_id": response.run_id,
             "domain": payload.domain,
+            "regime_signature": regime_signature,
+            "regime_matched_rule_ids": [r["rule_id"] for r in regime_rules],
             "status": response.status,
-            "transferred_rule_count": len(transferred_rules),
+            "transferred_rule_count": transferred_rule_count,
+            "plan_revision": response.diagnostics.get("plan_revision"),
+            "course_corrections": response.diagnostics.get("course_corrections", 0),
         },
         run_id=response.run_id,
         session_id=payload.session_id,
     )
+    response.diagnostics["regime_signature"] = regime_signature
+    response.diagnostics["regime_matched_rules"] = regime_rules
     response.diagnostics["transferred_rules"] = transferred_rules
+    response.diagnostics["transferred_rule_count"] = transferred_rule_count
     return response
 
 
 @router.post("/feedback", response_model=FeedbackResponse)
 async def submit_feedback(payload: FeedbackRequest, request: Request) -> FeedbackResponse:
     revisor: RuleRevisor = request.app.state.rule_revisor
+    evidence_ids = getattr(payload, "evidence_ids", None)
     result = revisor.apply_feedback(
         payload.rule_id,
         outcome=payload.outcome,
         reason=payload.reason,
         run_id=payload.run_id,
+        evidence_ids=evidence_ids,
     )
     return FeedbackResponse(
         rule_id=result.rule_id,
@@ -87,6 +206,80 @@ async def submit_feedback(payload: FeedbackRequest, request: Request) -> Feedbac
         new_confidence=result.new_confidence,
         success_count=result.success_count,
         failure_count=result.failure_count,
+    )
+
+
+@router.post("/rules/{rule_id}/promote", response_model=ReplayPromoteResponse)
+async def promote_candidate_rule_endpoint(
+    rule_id: str,
+    payload: ReplayPromoteRequest,
+    request: Request,
+) -> ReplayPromoteResponse:
+    state_graph: SymbolicStateGraph = request.app.state.state_graph
+    try:
+        result = state_graph.replay_and_promote_candidate(
+            rule_id,
+            env_id=payload.env_id,
+            min_support=payload.min_support,
+            min_pass_rate=payload.min_pass_rate,
+            promoted_confidence=payload.promoted_confidence,
+            run_id=payload.run_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return ReplayPromoteResponse(
+        rule_id=result.rule_id,
+        promoted=result.promoted,
+        previous_status=result.previous_status,
+        new_status=result.new_status,
+        matched_transitions=result.matched_transitions,
+        failed_transitions=result.failed_transitions,
+        pass_rate=result.pass_rate,
+        reason=result.reason,
+        evidence_ids=result.evidence_ids,
+    )
+
+
+@router.post("/rules/{rule_id}/quarantine", response_model=RuleActionResponse)
+async def quarantine_rule_endpoint(
+    rule_id: str,
+    payload: QuarantineRuleRequest,
+    request: Request,
+) -> RuleActionResponse:
+    revisor: RuleRevisor = request.app.state.rule_revisor
+    result = revisor.quarantine_on_contradiction(
+        rule_id,
+        reason=payload.reason,
+        run_id=payload.run_id,
+        evidence_ids=payload.evidence_ids,
+    )
+    return RuleActionResponse(
+        rule_id=result.rule_id,
+        status=result.new_status,
+        regime_signature=result.regime_signature,
+        confidence=result.new_confidence,
+    )
+
+
+@router.post("/rules/{rule_id}/rollback", response_model=RuleActionResponse)
+async def rollback_rule_endpoint(rule_id: str, request: Request) -> RuleActionResponse:
+    db: DeltaCoreDB = request.app.state.db
+    restored = db.rollback_rule(rule_id)
+    if not restored:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No rollback snapshot available for rule '{rule_id}'.",
+        )
+    with db.connection() as conn:
+        row = conn.execute("SELECT * FROM rules WHERE rule_id = ?", (rule_id,)).fetchone()
+    if row is None:
+        raise RuleNotFoundError(f"Rule '{rule_id}' not found.")
+    return RuleActionResponse(
+        rule_id=rule_id,
+        status=str(row["status"]),
+        regime_signature=str(row["regime_signature"] or "global"),
+        confidence=float(row["confidence"]),
     )
 
 

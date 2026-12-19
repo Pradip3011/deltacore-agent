@@ -38,12 +38,14 @@ class AdvisoryRequest(BaseModel):
 class CandidateScore(BaseModel):
     """Rubric scores assigned by the isolated Reality-Check Judge (0 to 10)."""
 
+    model_config = ConfigDict(ser_json_inf_nan="constants")
+
     feasibility: float = Field(..., ge=0, le=10, allow_inf_nan=False)
     cost_effort: float = Field(..., ge=0, le=10, allow_inf_nan=False)
     time_to_impact: float = Field(..., ge=0, le=10, allow_inf_nan=False)
     real_world_risk: float = Field(..., ge=0, le=10, allow_inf_nan=False)
 
-    @computed_field
+    @computed_field(return_type=float)
     @property
     def overall(self) -> float:
         total = self.feasibility + self.cost_effort + self.time_to_impact + self.real_world_risk
@@ -84,6 +86,17 @@ class FeedbackRequest(BaseModel):
     outcome: Literal["success", "failure"]
     reason: str = Field(default="", max_length=1000)
     run_id: str | None = Field(default=None, min_length=1, max_length=128)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("evidence_ids")
+    @classmethod
+    def validate_evidence_ids(cls, items: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in items:
+            value = item.strip()
+            if value:
+                cleaned.append(value)
+        return cleaned
 
 
 class FeedbackResponse(BaseModel):
@@ -96,6 +109,7 @@ class FeedbackResponse(BaseModel):
     new_confidence: float
     success_count: int
     failure_count: int
+    regime_signature: str = "global"
 
 
 class ActionProposalRequest(BaseModel):
