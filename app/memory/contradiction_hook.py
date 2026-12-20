@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from app.memory.db import DeltaCoreDB, compute_regime_signature
+from app.memory.rule_revision import RuleRevisor
 from app.memory.state_graph import SymbolicStateGraph
 
 
@@ -16,6 +18,7 @@ class ContradictionReport:
     checked_rules: int
     quarantined_rule_ids: list[str]
     reasons: dict[str, str]
+    consolidation_id: str | None = None
 
 
 class PostToolContradictionHook:
@@ -26,11 +29,28 @@ class PostToolContradictionHook:
         db: DeltaCoreDB,
         *,
         graph: SymbolicStateGraph | None = None,
+        revisor: RuleRevisor | None = None,
         quarantine_on_failure: bool = True,
+        record_consolidation_on_quarantine: bool = True,
     ) -> None:
         self.db = db
         self.graph = graph or SymbolicStateGraph(db)
+        self.revisor = revisor or RuleRevisor(db)
         self.quarantine_on_failure = quarantine_on_failure
+        self.record_consolidation_on_quarantine = record_consolidation_on_quarantine
+
+    @staticmethod
+    def _has_explicit_violation_match(rule_id: str, action_text: str, violations_text: str) -> bool:
+        if not violations_text:
+            return False
+        if rule_id.lower() in violations_text:
+            return True
+        tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9_]{4,}", action_text.lower())
+            if tok not in {"when", "then", "with", "from", "into", "rule", "using"}
+        ]
+        return any(tok in violations_text for tok in tokens[:4])
 
     def evaluate_tool_result(
         self,
@@ -40,6 +60,7 @@ class PostToolContradictionHook:
         result: dict[str, Any],
         technical_limits: list[str] | tuple[str, ...] | None = None,
         regime_signature: str | None = None,
+        anchor_regime_signature: str | None = None,
         run_id: str | None = None,
         session_id: str | None = None,
         evidence_ids: list[str] | None = None,
@@ -59,21 +80,24 @@ class PostToolContradictionHook:
             for v in (result.get("violations") or [])
             if str(v).strip()
         ]
+        violations_text = " ".join(violations).lower()
 
         quarantined: list[str] = []
         reasons: dict[str, str] = {}
         ev_list = list(dict.fromkeys(evidence_ids or []))
+        if run_id:
+            ev_list.append(f"run:{run_id}")
 
         if failed or not invariant_ok or violations:
             for rule in active_rules:
                 rule_id = str(rule["rule_id"])
                 rule_regime = str(rule.get("regime_signature") or "global")
-                action_text = str(rule.get("action_rule") or "").lower()
+                action_text = str(rule.get("action_rule") or "")
 
-                # Only auto-quarantine regime-specific rules on drift; keep global rules
-                # unless a violation explicitly names the rule or action.
-                explicit_hit = rule_id.lower() in " ".join(violations).lower() or (
-                    action_text and any(tok in " ".join(violations).lower() for tok in action_text.split()[:3])
+                explicit_hit = self._has_explicit_violation_match(
+                    rule_id,
+                    action_text,
+                    violations_text,
                 )
                 if not self.quarantine_on_failure:
                     continue
@@ -85,13 +109,35 @@ class PostToolContradictionHook:
                     f"failed={failed}, invariant_ok={invariant_ok}, "
                     f"violations={violations or ['unspecified_failure']}"
                 )
-                if self.db.quarantine_rule(
+                rev = self.revisor.quarantine_on_contradiction(
                     rule_id,
                     reason=reason,
+                    run_id=run_id,
                     evidence_ids=ev_list or [f"tool_drift:{tool_name}"],
-                ):
+                )
+                if rev.new_status in {"quarantined", "pruned"}:
                     quarantined.append(rule_id)
                     reasons[rule_id] = reason
+
+            consolidation_id: str | None = None
+            if quarantined and self.record_consolidation_on_quarantine:
+                anchor = anchor_regime_signature or target_regime
+                chain = [anchor] if anchor == target_regime else [anchor, target_regime]
+                consolidation_id = self.db.record_consolidation_run(
+                    domain=domain,
+                    regime_chain=chain,
+                    target_regime_signature=target_regime,
+                    anchor_regime_signature=anchor,
+                    retention_score=0.0,
+                    ood_pass_rate_delta=-1.0,
+                    transfer_delta=0.0,
+                    quarantined_rules=quarantined,
+                    rollback_count=0,
+                    promoted=False,
+                    status="quarantined_by_tool_contradiction",
+                    run_id=run_id,
+                    session_id=session_id,
+                )
 
             self.db.log_audit(
                 "post_tool_contradiction_detected",
@@ -101,15 +147,26 @@ class PostToolContradictionHook:
                     "regime_signature": target_regime,
                     "quarantined_rule_ids": quarantined,
                     "violations": violations,
+                    "consolidation_id": consolidation_id,
                 },
                 run_id=run_id,
                 session_id=session_id,
+            )
+
+            return ContradictionReport(
+                domain=domain,
+                regime_signature=target_regime,
+                checked_rules=len(active_rules),
+                quarantined_rule_ids=quarantined,
+                reasons=reasons,
+                consolidation_id=consolidation_id,
             )
 
         return ContradictionReport(
             domain=domain,
             regime_signature=target_regime,
             checked_rules=len(active_rules),
-            quarantined_rule_ids=quarantined,
-            reasons=reasons,
+            quarantined_rule_ids=[],
+            reasons={},
+            consolidation_id=None,
         )

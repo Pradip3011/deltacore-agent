@@ -1,4 +1,4 @@
-"""SQLite persistence for rules, hypotheses, transitions, audit logs, and HITL actions."""
+"""SQLite persistence for rules, hypotheses, transitions, consolidations, audit logs, and HITL actions."""
 
 from __future__ import annotations
 
@@ -64,6 +64,27 @@ CREATE TABLE IF NOT EXISTS state_transitions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_transitions_env_step ON state_transitions (env_id, step_index);
+
+CREATE TABLE IF NOT EXISTS consolidation_runs (
+    consolidation_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    regime_chain_json TEXT NOT NULL DEFAULT '[]',
+    target_regime_signature TEXT NOT NULL,
+    anchor_regime_signature TEXT NOT NULL,
+    retention_score REAL NOT NULL,
+    ood_pass_rate_delta REAL NOT NULL DEFAULT 0.0,
+    transfer_delta REAL NOT NULL DEFAULT 0.0,
+    quarantined_rules_json TEXT NOT NULL DEFAULT '[]',
+    rollback_count INTEGER NOT NULL DEFAULT 0,
+    promoted INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'recorded',
+    run_id TEXT,
+    session_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_consolidation_domain_created
+    ON consolidation_runs (domain, created_at);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -382,12 +403,13 @@ class DeltaCoreDB:
         now = utc_now_iso()
         with self.connection() as conn:
             row = conn.execute(
-                "SELECT evidence_ids_json, rollback_snapshot_json FROM rules WHERE rule_id = ?",
+                "SELECT * FROM rules WHERE rule_id = ?",
                 (rule_id,),
             ).fetchone()
             if row is None or not row["rollback_snapshot_json"]:
                 return False
             snap = json.loads(row["rollback_snapshot_json"])
+            current_snapshot = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
             current_evidence = json.loads(row["evidence_ids_json"] or "[]")
             snap_evidence = json.loads(snap.get("evidence_ids_json") or "[]")
             merged_evidence = list(dict.fromkeys(snap_evidence + current_evidence))
@@ -404,6 +426,7 @@ class DeltaCoreDB:
                     regime_signature = ?,
                     quarantine_reason = ?,
                     evidence_ids_json = ?,
+                    rollback_snapshot_json = ?,
                     updated_at = ?
                 WHERE rule_id = ?
                 """,
@@ -418,6 +441,7 @@ class DeltaCoreDB:
                     snap.get("regime_signature", "global"),
                     snap.get("quarantine_reason"),
                     self.scrub_and_dump(merged_evidence),
+                    current_snapshot,
                     now,
                     rule_id,
                 ),
@@ -458,6 +482,124 @@ class DeltaCoreDB:
         with self.connection() as conn:
             rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
+
+    @staticmethod
+    def passes_retention_gate(
+        *,
+        retention_score: float,
+        ood_pass_rate_delta: float,
+        min_retention: float = 0.90,
+        min_delta: float = -0.05,
+    ) -> bool:
+        return retention_score >= min_retention and ood_pass_rate_delta >= min_delta
+
+    def record_consolidation_run(
+        self,
+        *,
+        domain: str,
+        regime_chain: list[str],
+        target_regime_signature: str,
+        anchor_regime_signature: str,
+        retention_score: float,
+        ood_pass_rate_delta: float = 0.0,
+        transfer_delta: float = 0.0,
+        quarantined_rules: list[str] | None = None,
+        rollback_count: int = 0,
+        promoted: bool = False,
+        status: str = "recorded",
+        run_id: str | None = None,
+        session_id: str | None = None,
+        consolidation_id: str | None = None,
+    ) -> str:
+        cid = consolidation_id or str(uuid4())
+        clean_domain = self.scrub_text(domain)
+        chain_json = self.scrub_and_dump(regime_chain)
+        quarantined_json = self.scrub_and_dump(quarantined_rules or [])
+        now = utc_now_iso()
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO consolidation_runs (
+                    consolidation_id, domain, regime_chain_json,
+                    target_regime_signature, anchor_regime_signature,
+                    retention_score, ood_pass_rate_delta, transfer_delta,
+                    quarantined_rules_json, rollback_count, promoted,
+                    status, run_id, session_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    clean_domain,
+                    chain_json,
+                    self.scrub_text(target_regime_signature),
+                    self.scrub_text(anchor_regime_signature),
+                    float(retention_score),
+                    float(ood_pass_rate_delta),
+                    float(transfer_delta),
+                    quarantined_json,
+                    int(rollback_count),
+                    1 if promoted else 0,
+                    self.scrub_text(status),
+                    run_id,
+                    session_id,
+                    now,
+                ),
+            )
+        self.log_audit(
+            "consolidation_recorded",
+            {
+                "consolidation_id": cid,
+                "domain": clean_domain,
+                "target_regime_signature": target_regime_signature,
+                "anchor_regime_signature": anchor_regime_signature,
+                "retention_score": float(retention_score),
+                "ood_pass_rate_delta": float(ood_pass_rate_delta),
+                "transfer_delta": float(transfer_delta),
+                "rollback_count": int(rollback_count),
+                "promoted": bool(promoted),
+                "status": status,
+            },
+            run_id=run_id,
+            session_id=session_id,
+        )
+        return cid
+
+    def list_consolidation_runs(
+        self,
+        domain: str,
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM consolidation_runs
+                WHERE domain = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (domain, int(limit)),
+            ).fetchall()
+        return [
+            {
+                "consolidation_id": row["consolidation_id"],
+                "domain": row["domain"],
+                "regime_chain": json.loads(row["regime_chain_json"] or "[]"),
+                "target_regime_signature": row["target_regime_signature"],
+                "anchor_regime_signature": row["anchor_regime_signature"],
+                "retention_score": float(row["retention_score"]),
+                "ood_pass_rate_delta": float(row["ood_pass_rate_delta"]),
+                "transfer_delta": float(row["transfer_delta"]),
+                "quarantined_rules": json.loads(row["quarantined_rules_json"] or "[]"),
+                "rollback_count": int(row["rollback_count"]),
+                "promoted": bool(row["promoted"]),
+                "status": row["status"],
+                "run_id": row["run_id"],
+                "session_id": row["session_id"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
 
 
 class SQLiteTransitionStore:

@@ -111,3 +111,8 @@ with sqlite3.connect("workspace/deltacore.db") as conn:
 
 -------------------------------------------------------------------------------------------------
 
+Business Requirements Document (BRD): Autonomous Hypothesis & Cross-Domain Advisory Super-Agent
+1. Executive Summary & Product Vision
+This document defines the business and functional requirements for a next-generation, cross-domain Advisory Super-Agent designed to bridge practical problem-solving with foundational Artificial General Intelligence (AGI) research.
+
+Instead of attempting to build an unconstrained, monolithic "do-everything" agent that fails on real-world permissions and safety limits, the system operates as a Human-in-the-Loop Scientific Reasoning Engine. For any complex problem—or unknown interactive environment—the agent generates 10 diverse candidate solutions/hypotheses, rigorously filters them down to the Top 3 realistic, verifiable options, and continuously updates an external Symbolic State Memory to overcome the core technical bottlenecks blocking AGI today.

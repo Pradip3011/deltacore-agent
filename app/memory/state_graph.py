@@ -10,6 +10,19 @@ from uuid import uuid4
 from app.memory.db import DeltaCoreDB, SQLiteTransitionStore, compute_regime_signature, utc_now_iso
 
 
+def _canonical_action_key(action_text: str) -> str:
+    """Extract a canonical action identifier from a raw action or descriptive rule string."""
+    cleaned = (action_text or "").strip().lower()
+    if not cleaned:
+        return ""
+    if ":" in cleaned:
+        prefix, _, _ = cleaned.partition(":")
+        prefix = prefix.strip()
+        if prefix and " " not in prefix:
+            return prefix
+    return cleaned
+
+
 @dataclass(frozen=True)
 class CompactionResult:
     """Compact symbolic representation and measured byte-level reduction ratio."""
@@ -36,6 +49,7 @@ class ReplayGateResult:
     pass_rate: float
     reason: str
     evidence_ids: list[str]
+    consolidation_id: str | None = None
 
 
 class SymbolicStateGraph:
@@ -162,13 +176,20 @@ class SymbolicStateGraph:
         min_pass_rate: float = 1.0,
         promoted_confidence: float | None = None,
         run_id: str | None = None,
+        anchor_regime_signature: str | None = None,
+        regime_chain: list[str] | None = None,
+        retention_score: float | None = None,
+        ood_pass_rate_delta: float | None = None,
+        min_retention_score: float = 0.90,
+        min_ood_delta: float = -0.05,
     ) -> ReplayGateResult:
         """Replay a candidate rule against stored transitions before promoting to 'active'.
 
         Promotion requires:
-        - Existing rule with status == 'candidate'
-        - At least `min_support` transitions in `env_id` matching both regime_signature and action_rule
-        - pass_rate >= `min_pass_rate` (transitions where next_state.get('failed') is falsy)
+- Existing rule with status == 'candidate'
+- At least `min_support` transitions in `env_id` matching regime_signature and canonical action key
+- pass_rate >= `min_pass_rate` (transitions where next_state.get('failed') is falsy)
+- Optional retention gate when `retention_score` and `ood_pass_rate_delta` are provided
         """
         rule = self.get_rule(rule_id)
         if rule is None:
@@ -192,6 +213,7 @@ class SymbolicStateGraph:
         transitions = store.get_all_transitions()
         target_regime = str(rule.get("regime_signature") or "global")
         target_action = str(rule["action_rule"]).strip()
+        target_action_key = _canonical_action_key(target_action)
 
         matched = 0
         failed = 0
@@ -202,7 +224,11 @@ class SymbolicStateGraph:
             action = str(item.get("action") or "").strip()
             limits = state.get("technical_limits")
             tx_regime = compute_regime_signature(limits if isinstance(limits, list) else None)
-            if tx_regime != target_regime or action != target_action:
+            action_matches = (
+                action == target_action
+                or (target_action_key and _canonical_action_key(action) == target_action_key)
+            )
+            if tx_regime != target_regime or not action_matches:
                 continue
 
             matched += 1
@@ -214,13 +240,54 @@ class SymbolicStateGraph:
                 replay_evidence.append(f"replay_ok:{env_id}:{idx}")
 
         pass_rate = 0.0 if matched == 0 else (matched - failed) / matched
-        passed = matched >= max(1, min_support) and pass_rate >= min_pass_rate
+        replay_passed = matched >= max(1, min_support) and pass_rate >= min_pass_rate
+
+        retention_passed = True
+        if retention_score is not None and ood_pass_rate_delta is not None:
+            retention_passed = self.db.passes_retention_gate(
+                retention_score=float(retention_score),
+                ood_pass_rate_delta=float(ood_pass_rate_delta),
+                min_retention=min_retention_score,
+                min_delta=min_ood_delta,
+            )
+
+        passed = replay_passed and retention_passed
+        existing_evidence = json.loads(rule.get("evidence_ids_json") or "[]")
+        merged_evidence = list(dict.fromkeys(existing_evidence + replay_evidence))
 
         if not passed:
-            reason = (
-                f"Replay gate rejected: matched={matched} (min={min_support}), "
-                f"failed={failed}, pass_rate={pass_rate:.2f} (min={min_pass_rate:.2f})."
-            )
+            if not replay_passed:
+                reason = (
+                    f"Replay gate rejected: matched={matched} (min={min_support}), "
+                    f"failed={failed}, pass_rate={pass_rate:.2f} (min={min_pass_rate:.2f})."
+                )
+            else:
+                reason = (
+                    f"Retention gate rejected: retention={float(retention_score):.4f} "
+                    f"(min={min_retention_score:.4f}), ood_delta={float(ood_pass_rate_delta):.4f} "
+                    f"(min={min_ood_delta:.4f})."
+                )
+
+            consolidation_id: str | None = None
+            if retention_score is not None and ood_pass_rate_delta is not None:
+                anchor = anchor_regime_signature or target_regime
+                chain = regime_chain or ([anchor] if anchor == target_regime else [anchor, target_regime])
+                consolidation_id = self.db.record_consolidation_run(
+                    domain=str(rule["domain"]),
+                    regime_chain=chain,
+                    target_regime_signature=target_regime,
+                    anchor_regime_signature=anchor,
+                    retention_score=float(retention_score),
+                    ood_pass_rate_delta=float(ood_pass_rate_delta),
+                    transfer_delta=round(pass_rate - min_pass_rate, 4),
+                    quarantined_rules=[rule_id],
+                    rollback_count=0,
+                    promoted=False,
+                    status="replay_retention_rejected",
+                    run_id=run_id,
+                    session_id=env_id,
+                )
+
             self.db.log_audit(
                 "candidate_replay_rejected",
                 {
@@ -229,6 +296,8 @@ class SymbolicStateGraph:
                     "matched_transitions": matched,
                     "failed_transitions": failed,
                     "pass_rate": round(pass_rate, 4),
+                    "retention_passed": retention_passed,
+                    "consolidation_id": consolidation_id,
                     "reason": reason,
                 },
                 run_id=run_id,
@@ -244,6 +313,7 @@ class SymbolicStateGraph:
                 pass_rate=round(pass_rate, 4),
                 reason=reason,
                 evidence_ids=replay_evidence,
+                consolidation_id=consolidation_id,
             )
 
         now = utc_now_iso()
@@ -252,8 +322,6 @@ class SymbolicStateGraph:
             if promoted_confidence is not None
             else float(rule["confidence"])
         )
-        existing_evidence = json.loads(rule.get("evidence_ids_json") or "[]")
-        merged_evidence = list(dict.fromkeys(existing_evidence + replay_evidence))
         snapshot_json = json.dumps(rule, ensure_ascii=False, sort_keys=True)
 
         with self.db.connection() as conn:
@@ -276,6 +344,26 @@ class SymbolicStateGraph:
                 ),
             )
 
+        consolidation_id = None
+        if retention_score is not None and ood_pass_rate_delta is not None:
+            anchor = anchor_regime_signature or target_regime
+            chain = regime_chain or ([anchor] if anchor == target_regime else [anchor, target_regime])
+            consolidation_id = self.db.record_consolidation_run(
+                domain=str(rule["domain"]),
+                regime_chain=chain,
+                target_regime_signature=target_regime,
+                anchor_regime_signature=anchor,
+                retention_score=float(retention_score),
+                ood_pass_rate_delta=float(ood_pass_rate_delta),
+                transfer_delta=round(pass_rate - min_pass_rate, 4),
+                quarantined_rules=[],
+                rollback_count=0,
+                promoted=True,
+                status="promoted_after_replay",
+                run_id=run_id,
+                session_id=env_id,
+            )
+
         reason = (
             f"Promoted after replay: matched={matched}, failed={failed}, "
             f"pass_rate={pass_rate:.2f}."
@@ -289,6 +377,7 @@ class SymbolicStateGraph:
                 "failed_transitions": failed,
                 "pass_rate": round(pass_rate, 4),
                 "new_confidence": new_conf,
+                "consolidation_id": consolidation_id,
             },
             run_id=run_id,
             session_id=env_id,
@@ -303,6 +392,7 @@ class SymbolicStateGraph:
             pass_rate=round(pass_rate, 4),
             reason=reason,
             evidence_ids=merged_evidence,
+            consolidation_id=consolidation_id,
         )
 
     def get_active_rules(
@@ -385,6 +475,7 @@ class SymbolicStateGraph:
         rules = self.get_active_rules(
             domain,
             regime_signature=target_regime,
+            technical_limits=technical_limits,
             limit=max_rules,
         )
         compact_rules = [

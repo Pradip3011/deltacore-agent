@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.config import Settings
@@ -61,6 +61,12 @@ class ReplayPromoteRequest(BaseModel):
     min_pass_rate: float = Field(default=1.0, ge=0.0, le=1.0)
     promoted_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     run_id: str | None = None
+    anchor_regime_signature: str | None = None
+    regime_chain: list[str] | None = None
+    retention_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    ood_pass_rate_delta: float | None = Field(default=None, ge=-1.0, le=1.0)
+    min_retention_score: float = Field(default=0.90, ge=0.0, le=1.0)
+    min_ood_delta: float = Field(default=-0.05, ge=-1.0, le=1.0)
 
 
 class RuleActionResponse(BaseModel):
@@ -80,6 +86,25 @@ class ReplayPromoteResponse(BaseModel):
     pass_rate: float
     reason: str
     evidence_ids: list[str]
+    consolidation_id: str | None = None
+
+
+class ConsolidationRunRecord(BaseModel):
+    consolidation_id: str
+    domain: str
+    regime_chain: list[str]
+    target_regime_signature: str
+    anchor_regime_signature: str
+    retention_score: float
+    ood_pass_rate_delta: float
+    transfer_delta: float
+    quarantined_rules: list[str]
+    rollback_count: int
+    promoted: bool
+    status: str
+    run_id: str | None = None
+    session_id: str | None = None
+    created_at: str
 
 
 def _extract_rule_ids(
@@ -174,7 +199,6 @@ def _enforce_falsifiers_on_response(
 
 @router.post("/advisory", response_model=AdvisoryResponse)
 async def create_advisory(payload: AdvisoryRequest, request: Request) -> AdvisoryResponse:
-    # Pydantic validation above rejects invalid requests with HTTP 422 before reaching here.
     active_cfg: Settings = request.app.state.settings
     active_cfg.assert_provider_ready()
 
@@ -295,6 +319,12 @@ async def promote_candidate_rule_endpoint(
             min_pass_rate=payload.min_pass_rate,
             promoted_confidence=payload.promoted_confidence,
             run_id=payload.run_id,
+            anchor_regime_signature=payload.anchor_regime_signature,
+            regime_chain=payload.regime_chain,
+            retention_score=payload.retention_score,
+            ood_pass_rate_delta=payload.ood_pass_rate_delta,
+            min_retention_score=payload.min_retention_score,
+            min_ood_delta=payload.min_ood_delta,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -309,6 +339,7 @@ async def promote_candidate_rule_endpoint(
         pass_rate=result.pass_rate,
         reason=result.reason,
         evidence_ids=result.evidence_ids,
+        consolidation_id=result.consolidation_id,
     )
 
 
@@ -352,6 +383,17 @@ async def rollback_rule_endpoint(rule_id: str, request: Request) -> RuleActionRe
         regime_signature=str(row["regime_signature"] or "global"),
         confidence=float(row["confidence"]),
     )
+
+
+@router.get("/consolidations/{domain}", response_model=list[ConsolidationRunRecord])
+async def list_consolidation_runs_endpoint(
+    domain: str,
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[ConsolidationRunRecord]:
+    db: DeltaCoreDB = request.app.state.db
+    rows = db.list_consolidation_runs(domain, limit=limit)
+    return [ConsolidationRunRecord(**row) for row in rows]
 
 
 @router.post("/actions/propose", response_model=ActionProposalResponse)

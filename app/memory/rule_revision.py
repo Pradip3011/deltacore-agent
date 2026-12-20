@@ -1,4 +1,4 @@
-"""Downgrades, quarantines, or prunes failed rules based on outcome feedback."""
+"""Downgrades, quarantines, prunes, or retention-gates rules based on outcomes."""
 
 from __future__ import annotations
 
@@ -27,10 +27,12 @@ class RuleRevisionResult:
     success_count: int
     failure_count: int
     regime_signature: str = "global"
+    promoted: bool = False
+    consolidation_id: str | None = None
 
 
 class RuleRevisor:
-    """Adjusts symbolic rule confidence, quarantines drift, and prunes failing rules."""
+    """Adjusts symbolic rule confidence, quarantines drift, gates promotion, and prunes."""
 
     def __init__(
         self,
@@ -41,6 +43,8 @@ class RuleRevisor:
         downgrade_threshold: float = 0.65,
         prune_threshold: float = 0.25,
         max_failures_to_prune: int = 3,
+        min_retention_score: float = 0.90,
+        min_ood_delta: float = -0.05,
     ) -> None:
         self.db = db
         self.downgrade_step = downgrade_step
@@ -48,6 +52,8 @@ class RuleRevisor:
         self.downgrade_threshold = downgrade_threshold
         self.prune_threshold = prune_threshold
         self.max_failures_to_prune = max_failures_to_prune
+        self.min_retention_score = min_retention_score
+        self.min_ood_delta = min_ood_delta
 
     def apply_feedback(
         self,
@@ -148,6 +154,7 @@ class RuleRevisor:
             success_count=successes,
             failure_count=failures,
             regime_signature=regime_sig,
+            promoted=(prev_status != "active" and new_status == "active"),
         )
 
     def quarantine_on_contradiction(
@@ -222,4 +229,122 @@ class RuleRevisor:
             success_count=successes,
             failure_count=failures,
             regime_signature=regime_sig,
+            promoted=False,
+        )
+
+    def promote_with_retention_gate(
+        self,
+        rule_id: str,
+        *,
+        regime_chain: list[str],
+        anchor_regime_signature: str,
+        target_regime_signature: str,
+        retention_score: float,
+        ood_pass_rate_delta: float,
+        transfer_delta: float = 0.0,
+        promoted_confidence: float | None = None,
+        reason: str = "retention_gate",
+        run_id: str | None = None,
+        session_id: str | None = None,
+        evidence_ids: list[str] | None = None,
+    ) -> RuleRevisionResult:
+        """Promote a rule to active only if it passes retention and OOD-delta gates."""
+        clean_reason = self.db.scrub_text(reason)
+        extra_evidence = [e for e in (evidence_ids or []) if e]
+        if run_id:
+            extra_evidence.append(f"run:{run_id}")
+
+        passed = self.db.passes_retention_gate(
+            retention_score=retention_score,
+            ood_pass_rate_delta=ood_pass_rate_delta,
+            min_retention=self.min_retention_score,
+            min_delta=self.min_ood_delta,
+        )
+
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT * FROM rules WHERE rule_id = ?", (rule_id,)).fetchone()
+            if row is None:
+                raise RuleNotFoundError(f"Rule '{rule_id}' not found.")
+
+            domain = str(row["domain"])
+            prev_status = str(row["status"])
+            prev_conf = float(row["confidence"])
+            successes = int(row["success_count"])
+            failures = int(row["failure_count"])
+
+            snapshot_json = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
+            existing_evidence = json.loads(row["evidence_ids_json"] or "[]")
+            merged_evidence = list(dict.fromkeys([*existing_evidence, *extra_evidence]))
+            evidence_json = self.db.scrub_and_dump(merged_evidence)
+
+            if passed:
+                new_status = "active"
+                new_conf = (
+                    round(max(0.0, min(1.0, float(promoted_confidence))), 4)
+                    if promoted_confidence is not None
+                    else round(min(1.0, max(prev_conf, self.downgrade_threshold) + self.success_boost), 4)
+                )
+                quarantine_reason = None
+                rollback_count = 0
+            else:
+                new_status = "pruned" if prev_status == "pruned" else "quarantined"
+                new_conf = prev_conf
+                quarantine_reason = (
+                    f"{clean_reason}: retention={retention_score:.4f} "
+                    f"(floor={self.min_retention_score:.4f}), "
+                    f"ood_delta={ood_pass_rate_delta:.4f} (floor={self.min_ood_delta:.4f})"
+                )
+                rollback_count = 1 if prev_status == "active" else 0
+
+            conn.execute(
+                """
+                UPDATE rules
+                SET confidence = ?,
+                    status = ?,
+                    regime_signature = ?,
+                    quarantine_reason = ?,
+                    evidence_ids_json = ?,
+                    rollback_snapshot_json = ?,
+                    updated_at = ?
+                WHERE rule_id = ?
+                """,
+                (
+                    new_conf,
+                    new_status,
+                    self.db.scrub_text(target_regime_signature or "global"),
+                    quarantine_reason,
+                    evidence_json,
+                    snapshot_json,
+                    utc_now_iso(),
+                    rule_id,
+                ),
+            )
+
+        consolidation_id = self.db.record_consolidation_run(
+            domain=domain,
+            regime_chain=regime_chain,
+            target_regime_signature=target_regime_signature,
+            anchor_regime_signature=anchor_regime_signature,
+            retention_score=retention_score,
+            ood_pass_rate_delta=ood_pass_rate_delta,
+            transfer_delta=transfer_delta,
+            quarantined_rules=[] if passed else [rule_id],
+            rollback_count=rollback_count,
+            promoted=passed,
+            status="promoted" if passed else "quarantined_by_retention_gate",
+            run_id=run_id,
+            session_id=session_id,
+        )
+
+        return RuleRevisionResult(
+            rule_id=rule_id,
+            previous_status=prev_status,
+            new_status=new_status,
+            previous_confidence=prev_conf,
+            new_confidence=new_conf,
+            success_count=successes,
+            failure_count=failures,
+            regime_signature=target_regime_signature or "global",
+            promoted=passed,
+            consolidation_id=consolidation_id,
         )

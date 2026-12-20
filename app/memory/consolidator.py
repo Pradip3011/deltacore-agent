@@ -1,4 +1,4 @@
-"""Consolidate repeated execution transitions into regime-scoped candidate rules."""
+"""Consolidate repeated execution transitions into regime-scoped rules."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.memory.db import DeltaCoreDB, SQLiteTransitionStore, compute_regime_signature
+from app.memory.rule_revision import RuleRevisor
 
 
 @dataclass(frozen=True)
@@ -15,10 +16,16 @@ class ConsolidationResult:
     promoted_rule_ids: list[str]
     skipped_groups: int
     total_transitions: int
+    quarantined_rule_ids: list[str] = ()  # type: ignore[assignment]
+    consolidation_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.quarantined_rule_ids is None:
+            object.__setattr__(self, "quarantined_rule_ids", [])
 
 
 class TraceConsolidator:
-    """Promotes repeated, consistent state transitions into candidate rules."""
+    """Promotes repeated, consistent state transitions into candidate or gated rules."""
 
     def __init__(
         self,
@@ -26,10 +33,12 @@ class TraceConsolidator:
         *,
         min_support: int = 3,
         default_confidence: float = 0.7,
+        revisor: RuleRevisor | None = None,
     ) -> None:
         self.db = db
         self.min_support = max(1, min_support)
         self.default_confidence = default_confidence
+        self.revisor = revisor or RuleRevisor(db)
 
     def consolidate_env(
         self,
@@ -39,11 +48,17 @@ class TraceConsolidator:
         condition_pattern: str = "repeated_verified_transition",
         status: str = "candidate",
         evidence_prefix: str = "trace",
+        anchor_regime_signature: str | None = None,
+        regime_chain: list[str] | None = None,
+        retention_score: float | None = None,
+        ood_pass_rate_delta: float | None = None,
+        transfer_delta: float = 0.0,
+        run_id: str | None = None,
     ) -> ConsolidationResult:
         store = SQLiteTransitionStore(self.db, env_id=env_id)
         transitions = store.get_all_transitions()
         if not transitions:
-            return ConsolidationResult([], 0, 0)
+            return ConsolidationResult([], 0, 0, [])
 
         buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for idx, item in enumerate(transitions):
@@ -61,16 +76,24 @@ class TraceConsolidator:
             )
 
         promoted: list[str] = []
+        quarantined: list[str] = []
         skipped = 0
+        regimes_seen: list[str] = []
+
+        use_retention_gate = (
+            retention_score is not None and ood_pass_rate_delta is not None
+        )
 
         for (regime, action), entries in buckets.items():
+            if regime not in regimes_seen:
+                regimes_seen.append(regime)
+
             if len(entries) < self.min_support:
                 skipped += 1
                 continue
 
-            if any(bool((e.get("next_state") or {}).get("failed")) for e in entries):
-                skipped += 1
-                continue
+            has_failures = any(bool((e.get("next_state") or {}).get("failed")) for e in entries)
+            has_successes = any(not bool((e.get("next_state") or {}).get("failed")) for e in entries)
 
             digest = hashlib.sha256(
                 json.dumps(
@@ -81,6 +104,33 @@ class TraceConsolidator:
             rule_id = f"auto-{domain}-{digest}"
             evidence_ids = [f"{evidence_prefix}:{env_id}:{e['step']}" for e in entries]
 
+            if has_failures and has_successes:
+                self.db.upsert_regime_rule(
+                    rule_id=rule_id,
+                    domain=domain,
+                    condition_pattern=condition_pattern,
+                    action_rule=action,
+                    regime_signature=regime,
+                    confidence=self.default_confidence,
+                    status="candidate",
+                    source_session_id=env_id,
+                    evidence_ids=evidence_ids,
+                )
+                self.revisor.quarantine_on_contradiction(
+                    rule_id,
+                    reason="conflicting_transition_outcomes_in_replay_bucket",
+                    run_id=run_id,
+                    evidence_ids=evidence_ids,
+                )
+                quarantined.append(rule_id)
+                skipped += 1
+                continue
+
+            if has_failures:
+                skipped += 1
+                continue
+
+            initial_status = "candidate" if use_retention_gate else status
             self.db.upsert_regime_rule(
                 rule_id=rule_id,
                 domain=domain,
@@ -88,11 +138,55 @@ class TraceConsolidator:
                 action_rule=action,
                 regime_signature=regime,
                 confidence=self.default_confidence,
-                status=status,
+                status=initial_status,
                 source_session_id=env_id,
                 evidence_ids=evidence_ids,
             )
-            promoted.append(rule_id)
+
+            if use_retention_gate:
+                anchor = anchor_regime_signature or (regimes_seen[0] if regimes_seen else regime)
+                chain = regime_chain or [*regimes_seen]
+                rev = self.revisor.promote_with_retention_gate(
+                    rule_id,
+                    regime_chain=chain,
+                    anchor_regime_signature=anchor,
+                    target_regime_signature=regime,
+                    retention_score=float(retention_score),
+                    ood_pass_rate_delta=float(ood_pass_rate_delta),
+                    transfer_delta=transfer_delta,
+                    promoted_confidence=self.default_confidence,
+                    reason="trace_consolidation_retention_gate",
+                    run_id=run_id,
+                    session_id=env_id,
+                    evidence_ids=evidence_ids,
+                )
+                if rev.promoted:
+                    promoted.append(rule_id)
+                else:
+                    quarantined.append(rule_id)
+            else:
+                promoted.append(rule_id)
+
+        consolidation_id: str | None = None
+        if use_retention_gate and regimes_seen:
+            target_reg = regimes_seen[-1]
+            anchor_reg = anchor_regime_signature or regimes_seen[0]
+            chain = regime_chain or [*regimes_seen]
+            consolidation_id = self.db.record_consolidation_run(
+                domain=domain,
+                regime_chain=chain,
+                target_regime_signature=target_reg,
+                anchor_regime_signature=anchor_reg,
+                retention_score=float(retention_score),
+                ood_pass_rate_delta=float(ood_pass_rate_delta),
+                transfer_delta=transfer_delta,
+                quarantined_rules=quarantined,
+                rollback_count=0,
+                promoted=bool(promoted) and not quarantined,
+                status="consolidated_with_gate",
+                run_id=run_id,
+                session_id=env_id,
+            )
 
         self.db.log_audit(
             "trace_consolidation_completed",
@@ -100,9 +194,18 @@ class TraceConsolidator:
                 "env_id": env_id,
                 "domain": domain,
                 "promoted_rule_ids": promoted,
+                "quarantined_rule_ids": quarantined,
                 "skipped_groups": skipped,
                 "total_transitions": len(transitions),
+                "consolidation_id": consolidation_id,
             },
+            run_id=run_id,
             session_id=env_id,
         )
-        return ConsolidationResult(promoted, skipped, len(transitions))
+        return ConsolidationResult(
+            promoted_rule_ids=promoted,
+            skipped_groups=skipped,
+            total_transitions=len(transitions),
+            quarantined_rule_ids=quarantined,
+            consolidation_id=consolidation_id,
+        )
