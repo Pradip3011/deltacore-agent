@@ -227,8 +227,12 @@ class DeltaCoreDB:
         scrubbed = self.scrubber.scrub_value(data).value
         return json.dumps(scrubbed, ensure_ascii=False, sort_keys=True)
 
-    def scrub_text(self, text: str) -> str:
-        return str(self.scrubber.scrub_text(text).value)
+    def scrub_text(self, text: Any) -> str:
+        if text is None:
+            return ""
+        if isinstance(text, (dict, list)):
+            text = json.dumps(text, ensure_ascii=False, sort_keys=True)
+        return str(self.scrubber.scrub_text(str(text)).value)
 
     def log_audit(
         self,

@@ -31,6 +31,7 @@ class AutonomousLearningWorker:
         min_pass_rate: float = 1.0,
         min_retention_score: float = 0.90,
         min_ood_delta: float = -0.05,
+        max_promotions_per_cycle: int = 3,
     ) -> None:
         self.db = db
         self.graph = SymbolicStateGraph(db)
@@ -41,6 +42,7 @@ class AutonomousLearningWorker:
         self.min_pass_rate = min_pass_rate
         self.min_retention_score = min_retention_score
         self.min_ood_delta = min_ood_delta
+        self.max_promotions_per_cycle = max(0, int(max_promotions_per_cycle))
 
     def run_cycle(
         self,
@@ -52,6 +54,8 @@ class AutonomousLearningWorker:
         retention_score: float | None = None,
         ood_pass_rate_delta: float | None = None,
         run_id: str | None = None,
+        source_run_id: str | None = None,
+        max_promotions_per_cycle: int | None = None,
     ) -> CycleSummary:
         quarantined: list[str] = []
         for failure in recent_tool_failures or []:
@@ -70,9 +74,24 @@ class AutonomousLearningWorker:
             run_id=run_id,
         )
 
+        cap = (
+            self.max_promotions_per_cycle
+            if max_promotions_per_cycle is None
+            else max(0, int(max_promotions_per_cycle))
+        )
+        distinct_run = source_run_id is None or run_id is None or str(source_run_id) != str(run_id)
+        can_promote = (
+            cap > 0
+            and distinct_run
+            and retention_score is not None
+            and ood_pass_rate_delta is not None
+        )
+
         promoted: list[str] = []
-        if retention_score is not None and ood_pass_rate_delta is not None:
+        if can_promote:
             for cand in self.graph.list_candidates(domain=domain, regime_signature=regime_signature):
+                if len(promoted) >= cap:
+                    break
                 rid = str(cand["rule_id"])
                 res = self.graph.replay_and_promote_candidate(
                     rid,
