@@ -30,3 +30,20 @@ build/
 dist/
 
 *.code-workspace
+# Local backups
+*.bak
+*.bak.*
+
+# Runtime benchmark artifacts
+workspace/adaptation-v31-*/
+workspace/adaptation_report.json
+workspace/restart_recovery_snapshot.json
+
+# SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
+# Python cache
+__pycache__/
+*.pyc

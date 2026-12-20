@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -30,6 +31,16 @@ from app.schemas import (
 router = APIRouter(prefix="/v1", tags=["advisory"])
 
 _RULE_ID_RE = re.compile(r"^\[([^|\]]+)\|")
+_BUDGET_RE = re.compile(
+    r"\b(timeout|p95_step_sla)\s*<=\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|s|sec|secs)?\b",
+    re.IGNORECASE,
+)
+_BLOCKING_INVARIANTS: tuple[str, ...] = (
+    "strict_zero_retry_invariant",
+    "zero_retry",
+    "no_retry",
+    "no-retry",
+)
 
 _COLD_START_FALSIFIERS: dict[str, tuple[str, str]] = {
     "cs_impossible": (
@@ -126,6 +137,101 @@ def _extract_rule_ids(
     return ids
 
 
+def _parse_budgets(items: list[str] | tuple[str, ...] | None) -> dict[str, float]:
+    budgets: dict[str, float] = {}
+    for raw in items or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        for match in _BUDGET_RE.finditer(text):
+            metric = match.group(1).lower()
+            value = float(match.group(2))
+            unit = (match.group(3) or "s").lower()
+            seconds = value / 1000.0 if unit == "ms" else value
+            existing = budgets.get(metric)
+            budgets[metric] = seconds if existing is None else min(existing, seconds)
+    return budgets
+
+
+def _has_blocking_invariant(text: str) -> bool:
+    lowered = text.lower()
+    return any(token in lowered for token in _BLOCKING_INVARIANTS)
+
+
+def _select_provisional_transfers(
+    db: DeltaCoreDB,
+    *,
+    domain: str,
+    target_regime: str,
+    target_limits: list[str] | tuple[str, ...] | None,
+) -> list[dict[str, Any]]:
+    """Read-only sibling compatibility gate; never mutates rules or promotes into target_regime."""
+    limit_tokens = [str(x).strip() for x in (target_limits or ()) if str(x).strip()]
+    if any(_has_blocking_invariant(tok) for tok in limit_tokens):
+        return []
+
+    target_budgets = _parse_budgets(limit_tokens)
+    clean_domain = domain.strip()
+    clean_target = target_regime.strip()
+    if not clean_domain or not clean_target:
+        return []
+
+    try:
+        with db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    rule_id,
+                    domain,
+                    regime_signature,
+                    condition_pattern,
+                    action_rule,
+                    confidence,
+                    status
+                FROM rules
+                WHERE domain = ?
+                  AND lower(COALESCE(status, '')) = 'active'
+                  AND COALESCE(regime_signature, '') NOT IN ('', 'global', ?)
+                ORDER BY confidence DESC, rule_id ASC
+                """,
+                (clean_domain, clean_target),
+            ).fetchall()
+    except (sqlite3.Error, AttributeError):
+        return []
+
+    matches: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for row in rows:
+        rule = dict(row)
+        rid = str(rule.get("rule_id") or "").strip()
+        if not rid or rid in seen_ids:
+            continue
+
+        condition_text = str(rule.get("condition_pattern") or "")
+        action_text = str(rule.get("action_rule") or "")
+        if _has_blocking_invariant(condition_text) or _has_blocking_invariant(action_text):
+            continue
+
+        source_budgets = _parse_budgets([condition_text, action_text])
+        incompatible = False
+        for metric, target_sec in target_budgets.items():
+            source_sec = source_budgets.get(metric)
+            if source_sec is not None and target_sec < source_sec:
+                incompatible = True
+                break
+        if incompatible:
+            continue
+
+        seen_ids.add(rid)
+        rule["source_regime_signature"] = str(rule.get("regime_signature") or "")
+        rule["target_regime_signature"] = clean_target
+        rule["transfer_status"] = "provisional_transfer"
+        rule["requires_holdout_verification"] = True
+        matches.append(rule)
+
+    return matches
+
+
 def _demote_domain_bleed(response: AdvisoryResponse, objective: str) -> None:
     """Cap candidates that introduce out-of-domain nouns absent from the objective."""
     obj_lower = objective.lower()
@@ -154,6 +260,7 @@ def _enforce_falsifiers_on_response(
     *,
     domain: str = "",
     objective: str = "",
+    provisional_transfer_active: bool = False,
 ) -> bool:
     """Ensure every candidate carries a falsifier gate; returns True if provisional."""
     if regime_rules:
@@ -167,6 +274,10 @@ def _enforce_falsifiers_on_response(
             or "block promotion and rollback to last verified replay snapshot"
         )
         provisional = False
+    elif provisional_transfer_active:
+        cond = "holdout_pass_rate < 1.0 or ood_pass_rate_delta < -0.05"
+        action = "keep transfer provisional; block native promotion until holdout passes"
+        provisional = True
     else:
         cond, action = _COLD_START_FALSIFIERS.get(
             domain,
@@ -216,6 +327,15 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
         statuses=("active",),
     )
 
+    provisional_transfer_rules: list[dict[str, Any]] = []
+    if not regime_rules:
+        provisional_transfer_rules = _select_provisional_transfers(
+            db,
+            domain=payload.domain,
+            target_regime=regime_signature,
+            target_limits=payload.technical_limits,
+        )
+
     transferred_rules = state_graph.format_brief_for_prompt(
         payload.domain,
         regime_signature=regime_signature,
@@ -237,6 +357,7 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
         regime_rules,
         domain=payload.domain,
         objective=payload.objective,
+        provisional_transfer_active=bool(provisional_transfer_rules),
     )
 
     unique_rule_ids = _extract_rule_ids(regime_rules, transferred_rules)
@@ -244,6 +365,12 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
         len(unique_rule_ids)
         if unique_rule_ids
         else max(len(regime_rules), len(transferred_rules))
+    )
+
+    transfer_mode = (
+        "exact"
+        if regime_rules
+        else ("provisional_transfer" if provisional_transfer_rules else "blocked_cold_start")
     )
 
     for candidate in response.top_solutions:
@@ -258,6 +385,7 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
                 "candidate_id": candidate.id,
                 "title": candidate.title,
                 "regime_signature": regime_signature,
+                "transfer_mode": transfer_mode,
             },
         )
     db.log_audit(
@@ -267,6 +395,8 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
             "domain": payload.domain,
             "regime_signature": regime_signature,
             "regime_matched_rule_ids": [r["rule_id"] for r in regime_rules],
+            "provisional_transfer_rule_ids": [r["rule_id"] for r in provisional_transfer_rules],
+            "transfer_mode": transfer_mode,
             "status": response.status,
             "transferred_rule_count": transferred_rule_count,
             "provisional_cold_start": provisional_cold_start,
@@ -278,6 +408,8 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
     )
     response.diagnostics["regime_signature"] = regime_signature
     response.diagnostics["regime_matched_rules"] = regime_rules
+    response.diagnostics["provisional_transfer_rules"] = provisional_transfer_rules
+    response.diagnostics["transfer_mode"] = transfer_mode
     response.diagnostics["transferred_rules"] = transferred_rules
     response.diagnostics["transferred_rule_count"] = transferred_rule_count
     response.diagnostics["provisional_cold_start"] = provisional_cold_start

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -38,6 +39,15 @@ CREATE TABLE IF NOT EXISTS rules (
 
 CREATE INDEX IF NOT EXISTS idx_rules_domain_status ON rules (domain, status);
 
+CREATE TABLE IF NOT EXISTS consolidation_checkpoints (
+    env_id TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    regime_signature TEXT NOT NULL,
+    last_transition_id INTEGER NOT NULL CHECK(last_transition_id >= 0),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (env_id, domain, regime_signature)
+);
+
 CREATE TABLE IF NOT EXISTS hypotheses (
     hypothesis_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
@@ -64,6 +74,7 @@ CREATE TABLE IF NOT EXISTS state_transitions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_transitions_env_step ON state_transitions (env_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_transitions_env_id ON state_transitions (env_id, id);
 
 CREATE TABLE IF NOT EXISTS consolidation_runs (
     consolidation_id TEXT PRIMARY KEY,
@@ -127,6 +138,13 @@ def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
         return json.loads(raw)
     except (ValueError, TypeError):
         return copy.deepcopy(fallback)
+
+
+def flat_rule_snapshot(row: Any) -> str:
+    """Serialize one previous rule version, without recursive history."""
+    snapshot = dict(row)
+    snapshot.pop("rollback_snapshot_json", None)
+    return json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
 
 
 def compute_regime_signature(constraints: list[str] | tuple[str, ...] | None) -> str:
@@ -322,16 +340,36 @@ class DeltaCoreDB:
         status: str = "active",
         source_session_id: str | None = None,
         evidence_ids: list[str] | None = None,
+        preserve_lifecycle: bool = False,
     ) -> None:
+        if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+            raise ValueError("confidence must be between 0 and 1")
         now = utc_now_iso()
         evidence_json = self.scrub_and_dump(evidence_ids or [])
         with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT * FROM rules WHERE rule_id = ?",
                 (rule_id,),
             ).fetchone()
+            if existing is not None and preserve_lifecycle:
+                identity = (self.scrub_text(domain), self.scrub_text(condition_pattern),
+                            self.scrub_text(action_rule), self.scrub_text(regime_signature or "global"))
+                if identity != tuple(existing[k] for k in ("domain", "condition_pattern", "action_rule", "regime_signature")):
+                    raise ValueError("Existing rule identity differs")
+                old = _safe_json_loads(existing["evidence_ids_json"], [])
+                if not isinstance(old, list):
+                    raise ValueError("Invalid stored evidence")
+                merged = list(dict.fromkeys([*old, *(evidence_ids or [])]))
+                merged_json = self.scrub_and_dump(merged)
+                if merged_json != existing["evidence_ids_json"]:
+                    conn.execute(
+                        "UPDATE rules SET evidence_ids_json=?, updated_at=? WHERE rule_id=?",
+                        (merged_json, now, rule_id),
+                    )
+                return
             snapshot_json = (
-                json.dumps(dict(existing), ensure_ascii=False, sort_keys=True)
+                flat_rule_snapshot(existing)
                 if existing is not None
                 else None
             )
@@ -384,10 +422,11 @@ class DeltaCoreDB:
         now = utc_now_iso()
         clean_reason = self.scrub_text(reason)
         with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM rules WHERE rule_id = ?", (rule_id,)).fetchone()
             if row is None:
                 return False
-            snapshot_json = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
+            snapshot_json = flat_rule_snapshot(row)
             existing_evidence = _safe_json_loads(row["evidence_ids_json"], [])
             if not isinstance(existing_evidence, list):
                 existing_evidence = []
@@ -433,6 +472,7 @@ class DeltaCoreDB:
     ) -> bool:
         now = utc_now_iso()
         with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM rules WHERE rule_id = ?",
                 (rule_id,),
@@ -442,7 +482,7 @@ class DeltaCoreDB:
             snap = _safe_json_loads(row["rollback_snapshot_json"], None)
             if not isinstance(snap, dict):
                 return False
-            current_snapshot = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
+            current_snapshot = flat_rule_snapshot(row)
             current_evidence = _safe_json_loads(row["evidence_ids_json"], [])
             snap_evidence = _safe_json_loads(snap.get("evidence_ids_json"), [])
             if not isinstance(current_evidence, list):
@@ -496,6 +536,52 @@ class DeltaCoreDB:
         )
         return True
 
+    def get_rule(self, rule_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM rules WHERE rule_id=?", (rule_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_consolidation_checkpoint(self, *, env_id: str, domain: str,
+                                     regime_signature: str) -> int:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT last_transition_id FROM consolidation_checkpoints "
+                "WHERE env_id=? AND domain=? AND regime_signature=?",
+                (env_id, domain, regime_signature),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def advance_consolidation_checkpoint(self, *, env_id: str, domain: str,
+                                         regime_signature: str, expected_id: int,
+                                         last_transition_id: int,
+                                         conn: sqlite3.Connection) -> None:
+        """Call inside the SAME write transaction as durable evidence processing.
+
+        Caller owns the transaction and must roll back on any exception.
+        """
+        if not conn.in_transaction:
+            raise RuntimeError("An active write transaction is required")
+        if expected_id < 0 or last_transition_id < expected_id:
+            raise ValueError("Invalid checkpoint progression")
+        key = (env_id, domain, regime_signature)
+        row = conn.execute(
+            "SELECT last_transition_id FROM consolidation_checkpoints "
+            "WHERE env_id=? AND domain=? AND regime_signature=?", key,
+        ).fetchone()
+        if (int(row[0]) if row else 0) != expected_id:
+            raise RuntimeError("Checkpoint changed concurrently")
+        if last_transition_id and not conn.execute(
+            "SELECT 1 FROM state_transitions WHERE env_id=? AND id=?",
+            (env_id, last_transition_id),
+        ).fetchone():
+            raise ValueError("Checkpoint transition does not belong to environment")
+        conn.execute(
+            "INSERT INTO consolidation_checkpoints VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(env_id, domain, regime_signature) DO UPDATE SET "
+            "last_transition_id=excluded.last_transition_id, updated_at=excluded.updated_at",
+            (*key, last_transition_id, utc_now_iso()),
+        )
+
     def list_rules_for_regime(
         self,
         domain: str,
@@ -530,7 +616,12 @@ class DeltaCoreDB:
         min_retention: float = 0.90,
         min_delta: float = -0.05,
     ) -> bool:
-        return retention_score >= min_retention and ood_pass_rate_delta >= min_delta
+        values = (retention_score, ood_pass_rate_delta, min_retention, min_delta)
+        if not all(math.isfinite(v) for v in values):
+            return False
+        return (0 <= retention_score <= 1 and -1 <= ood_pass_rate_delta <= 1
+                and 0 <= min_retention <= 1 and -1 <= min_delta <= 1
+                and retention_score >= min_retention and ood_pass_rate_delta >= min_delta)
 
     def record_consolidation_run(
         self,
@@ -660,6 +751,7 @@ class SQLiteTransitionStore:
         clean_action = self.db.scrub_text(action)
         digest = compute_state_hash(next_state)
         with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT COALESCE(MAX(step_index), -1) + 1 AS next_idx "
                 "FROM state_transitions WHERE env_id = ?",
@@ -703,3 +795,17 @@ class SQLiteTransitionStore:
             }
             for row in rows
         ]
+    def get_transitions_after(self, after_id: int = 0, *, limit: int = 1000) -> list[dict[str, Any]]:
+        """Read a bounded page ordered by persistent database identity."""
+        if after_id < 0 or not 1 <= limit <= 10000:
+            raise ValueError("Invalid transition cursor or page size")
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, step_index, state_json, action, next_state_json, created_at "
+                "FROM state_transitions WHERE env_id=? AND id>? ORDER BY id LIMIT ?",
+                (self.env_id, after_id, limit),
+            ).fetchall()
+        return [{"id": int(r["id"]), "step_index": int(r["step_index"]),
+                 "state": _safe_json_loads(r["state_json"], {}), "action": r["action"],
+                 "next_state": _safe_json_loads(r["next_state_json"], {}),
+                 "created_at": r["created_at"]} for r in rows]

@@ -1,4 +1,4 @@
-"""Cross-session rule transfer, replay promotion gates, and >= 60% context compaction via symbolic rules."""
+"""DeltaCore V3: governed symbolic memory and independent holdout validation."""
 
 from __future__ import annotations
 
@@ -8,20 +8,19 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
-from app.memory.db import DeltaCoreDB, SQLiteTransitionStore, compute_regime_signature, utc_now_iso
+from app.memory.db import DeltaCoreDB, compute_regime_signature, utc_now_iso, flat_rule_snapshot
 
 
 def _canonical_action_key(action_text: str) -> str:
-    """Extract a canonical action identifier from a raw action or descriptive rule string."""
-    cleaned = (action_text or "").strip().lower()
+    """Compare complete actions, preserving case and JSON parameter values."""
+    cleaned = (action_text or "").strip()
     if not cleaned:
         return ""
-    if ":" in cleaned:
-        prefix, _, _ = cleaned.partition(":")
-        prefix = prefix.strip()
-        if prefix and " " not in prefix:
-            return prefix
-    return cleaned
+    try:
+        parsed = json.loads(cleaned)
+        return "json:" + json.dumps(parsed, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (ValueError, TypeError):
+        return "text:" + cleaned
 
 
 def _parse_evidence_ids(raw: Any) -> list[str]:
@@ -42,7 +41,7 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
 
 @dataclass(frozen=True)
 class CompactionResult:
-    """Compact symbolic representation and measured byte-level reduction ratio."""
+    """Compact symbolic representation and measured character-level reduction ratio."""
 
     domain: str
     regime_signature: str
@@ -67,6 +66,8 @@ class ReplayGateResult:
     reason: str
     evidence_ids: list[str]
     consolidation_id: str | None = None
+    unknown_transitions: int = 0
+    excluded_transitions: int = 0
 
 
 class SymbolicStateGraph:
@@ -92,68 +93,25 @@ class SymbolicStateGraph:
             raise ValueError("confidence must be a finite number between 0.0 and 1.0.")
 
         rid = rule_id or str(uuid4())
-        now = utc_now_iso()
-        clean_domain = self.db.scrub_text(domain.strip())
-        clean_cond = self.db.scrub_text(condition_pattern.strip())
-        clean_action = self.db.scrub_text(action_rule.strip())
-        clean_regime = self.db.scrub_text((regime_signature or "global").strip())
-        evidence_json = self.db.scrub_and_dump(_dedupe_preserve_order(evidence_ids or []))
-
+        domain, condition_pattern, action_rule = (self.db.scrub_text(x.strip()) for x in (domain, condition_pattern, action_rule))
+        regime_signature = self.db.scrub_text((regime_signature or "global").strip())
+        if not all((domain, condition_pattern, action_rule, regime_signature)):
+            raise ValueError("Rule identity must not be empty")
         with self.db.connection() as conn:
-            existing = conn.execute(
-                "SELECT * FROM rules WHERE rule_id = ?",
-                (rid,),
-            ).fetchone()
-            snapshot_json = (
-                json.dumps(dict(existing), ensure_ascii=False, sort_keys=True)
-                if existing is not None
-                else None
-            )
-            conn.execute(
-                """
-                INSERT INTO rules (
-                    rule_id, domain, condition_pattern, action_rule,
-                    confidence, status, success_count, failure_count,
-                    source_session_id, regime_signature, quarantine_reason,
-                    evidence_ids_json, rollback_snapshot_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', 0, 0, ?, ?, NULL, ?, ?, ?, ?)
-                ON CONFLICT(rule_id) DO UPDATE SET
-                    domain = excluded.domain,
-                    condition_pattern = excluded.condition_pattern,
-                    action_rule = excluded.action_rule,
-                    confidence = excluded.confidence,
-                    status = 'active',
-                    source_session_id = COALESCE(excluded.source_session_id, rules.source_session_id),
-                    regime_signature = excluded.regime_signature,
-                    quarantine_reason = NULL,
-                    evidence_ids_json = excluded.evidence_ids_json,
-                    rollback_snapshot_json = excluded.rollback_snapshot_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    rid,
-                    clean_domain,
-                    clean_cond,
-                    clean_action,
-                    float(confidence),
-                    source_session_id,
-                    clean_regime,
-                    evidence_json,
-                    snapshot_json,
-                    now,
-                    now,
-                ),
-            )
-        self.db.log_audit(
-            "rule_recorded",
-            {
-                "rule_id": rid,
-                "domain": clean_domain,
-                "regime_signature": clean_regime,
-                "confidence": float(confidence),
-            },
-            session_id=source_session_id,
-        )
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute("SELECT * FROM rules WHERE rule_id=?", (rid,)).fetchone()
+            if old is not None:
+                if tuple(old[k] for k in ("domain", "condition_pattern", "action_rule", "regime_signature")) != (domain, condition_pattern, action_rule, regime_signature):
+                    raise ValueError("Existing rule identity cannot be changed")
+                return rid
+            now = utc_now_iso()
+            # Explicit trusted registration remains available for legacy seed rules.
+            conn.execute("""INSERT INTO rules(rule_id,domain,condition_pattern,action_rule,
+                confidence,status,source_session_id,regime_signature,evidence_ids_json,created_at,updated_at)
+                VALUES(?,?,?,?,?,'active',?,?,?,?,?)""", (rid, domain, condition_pattern, action_rule,
+                confidence, source_session_id, regime_signature, self.db.scrub_and_dump(_dedupe_preserve_order(evidence_ids or [])), now, now))
+            conn.execute("INSERT INTO audit_logs(event_type,session_id,payload_json,created_at) VALUES(?,?,?,?)",
+                ("rule_recorded", source_session_id, self.db.scrub_and_dump({"rule_id":rid,"domain":domain,"regime_signature":regime_signature,"confidence":confidence,"trusted_registration":True}), now))
         return rid
 
     def get_rule(self, rule_id: str) -> dict[str, Any] | None:
@@ -199,223 +157,130 @@ class SymbolicStateGraph:
         ood_pass_rate_delta: float | None = None,
         min_retention_score: float = 0.90,
         min_ood_delta: float = -0.05,
+        source_run_id: str | None = None,
     ) -> ReplayGateResult:
-        """Replay a candidate rule against stored transitions before promoting to 'active'."""
-        rule = self.get_rule(rule_id)
-        if rule is None:
-            raise ValueError(f"Rule not found: {rule_id!r}")
+        """Validate explicitly labelled, post-discovery holdout observations.
 
-        prev_status = str(rule["status"])
-        if prev_status != "candidate":
-            return ReplayGateResult(
-                rule_id=rule_id,
-                promoted=False,
-                previous_status=prev_status,
-                new_status=prev_status,
-                matched_transitions=0,
-                failed_transitions=0,
-                pass_rate=0.0,
-                reason=f"Rule status is '{prev_status}', expected 'candidate'.",
-                evidence_ids=[],
-            )
-
-        has_retention_gate = retention_score is not None and ood_pass_rate_delta is not None
-        gate_retention = 0.0
-        gate_ood_delta = 0.0
-        if has_retention_gate:
-            gate_retention = float(retention_score)
-            gate_ood_delta = float(ood_pass_rate_delta)
-            if not (math.isfinite(gate_retention) and math.isfinite(gate_ood_delta)):
-                raise ValueError("retention_score and ood_pass_rate_delta must be finite numbers.")
-
-        store = SQLiteTransitionStore(self.db, env_id=env_id)
-        transitions = store.get_all_transitions()
-        target_regime = str(rule.get("regime_signature") or "global")
-        target_action = str(rule["action_rule"]).strip()
-        target_action_key = _canonical_action_key(target_action)
-
-        matched = 0
-        failed = 0
-        replay_evidence: list[str] = []
-
-        for idx, item in enumerate(transitions):
-            state = item.get("state") or {}
-            action = str(item.get("action") or "").strip()
-            limits = state.get("technical_limits") if isinstance(state, dict) else None
-            tx_regime = compute_regime_signature(limits if isinstance(limits, list) else None)
-            action_matches = (
-                action == target_action
-                or (target_action_key and _canonical_action_key(action) == target_action_key)
-            )
-            if tx_regime != target_regime or not action_matches:
-                continue
-
-            matched += 1
-            next_state = item.get("next_state") if isinstance(item.get("next_state"), dict) else {}
-            if bool(next_state.get("failed")):
-                failed += 1
-                replay_evidence.append(f"replay_fail:{env_id}:{idx}")
-            else:
-                replay_evidence.append(f"replay_ok:{env_id}:{idx}")
-
-        pass_rate = 0.0 if matched == 0 else (matched - failed) / matched
-        replay_passed = matched >= max(1, int(min_support)) and pass_rate >= float(min_pass_rate)
-
-        retention_passed = True
-        if has_retention_gate:
-            retention_passed = self.db.passes_retention_gate(
-                retention_score=gate_retention,
-                ood_pass_rate_delta=gate_ood_delta,
-                min_retention=min_retention_score,
-                min_delta=min_ood_delta,
-            )
-
-        passed = replay_passed and retention_passed
-        existing_evidence = _parse_evidence_ids(rule.get("evidence_ids_json"))
-        merged_evidence = _dedupe_preserve_order(existing_evidence + replay_evidence)
-
-        if not passed:
-            if not replay_passed:
-                reason = (
-                    f"Replay gate rejected: matched={matched} (min={min_support}), "
-                    f"failed={failed}, pass_rate={pass_rate:.2f} (min={min_pass_rate:.2f})."
-                )
-            else:
-                reason = (
-                    f"Retention gate rejected: retention={gate_retention:.4f} "
-                    f"(min={min_retention_score:.4f}), ood_delta={gate_ood_delta:.4f} "
-                    f"(min={min_ood_delta:.4f})."
-                )
-
-            consolidation_id: str | None = None
-            if has_retention_gate:
-                anchor = anchor_regime_signature or target_regime
-                chain = _dedupe_preserve_order(
-                    regime_chain or ([anchor] if anchor == target_regime else [anchor, target_regime])
-                )
-                consolidation_id = self.db.record_consolidation_run(
-                    domain=str(rule["domain"]),
-                    regime_chain=chain,
-                    target_regime_signature=target_regime,
-                    anchor_regime_signature=anchor,
-                    retention_score=gate_retention,
-                    ood_pass_rate_delta=gate_ood_delta,
-                    transfer_delta=round(pass_rate - min_pass_rate, 4),
-                    quarantined_rules=[rule_id],
-                    rollback_count=0,
-                    promoted=False,
-                    status="replay_retention_rejected",
-                    run_id=run_id,
-                    session_id=env_id,
-                )
-
-            self.db.log_audit(
-                "candidate_replay_rejected",
-                {
-                    "rule_id": rule_id,
-                    "env_id": env_id,
-                    "matched_transitions": matched,
-                    "failed_transitions": failed,
-                    "pass_rate": round(pass_rate, 4),
-                    "retention_passed": retention_passed,
-                    "consolidation_id": consolidation_id,
-                    "reason": reason,
-                },
-                run_id=run_id,
-                session_id=env_id,
-            )
-            return ReplayGateResult(
-                rule_id=rule_id,
-                promoted=False,
-                previous_status=prev_status,
-                new_status=prev_status,
-                matched_transitions=matched,
-                failed_transitions=failed,
-                pass_rate=round(pass_rate, 4),
-                reason=reason,
-                evidence_ids=replay_evidence,
-                consolidation_id=consolidation_id,
-            )
-
-        now = utc_now_iso()
-        raw_conf = float(promoted_confidence) if promoted_confidence is not None else float(rule["confidence"])
-        if not math.isfinite(raw_conf):
-            raise ValueError("promoted_confidence must be a finite number.")
-        new_conf = round(max(0.0, min(1.0, raw_conf)), 4)
-        snapshot_json = json.dumps(rule, ensure_ascii=False, sort_keys=True)
-
+        Holdout state must contain evidence_role='holdout' and source_run_id.
+        Use a separate holdout environment to avoid consolidation consuming it.
+        """
+        from datetime import datetime
+        def metric(value, low, high):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+                raise ValueError("Invalid replay metric")
+            return float(value)
+        min_pass_rate = metric(min_pass_rate, 0, 1)
+        min_retention_score = metric(min_retention_score, 0, 1)
+        min_ood_delta = metric(min_ood_delta, -1, 1)
+        if isinstance(min_support, bool) or not isinstance(min_support, int) or min_support < 1:
+            raise ValueError("min_support must be a positive integer")
+        if (retention_score is None) != (ood_pass_rate_delta is None):
+            raise ValueError("Both retention metrics are required")
+        gated = retention_score is not None
+        if gated:
+            retention_score = metric(retention_score, 0, 1)
+            ood_pass_rate_delta = metric(ood_pass_rate_delta, -1, 1)
+        if promoted_confidence is not None:
+            promoted_confidence = metric(promoted_confidence, 0, 1)
         with self.db.connection() as conn:
-            conn.execute(
-                """
-                UPDATE rules
-                SET status = 'active',
-                    confidence = ?,
-                    evidence_ids_json = ?,
-                    rollback_snapshot_json = ?,
-                    updated_at = ?
-                WHERE rule_id = ?
-                """,
-                (
-                    new_conf,
-                    self.db.scrub_and_dump(merged_evidence),
-                    snapshot_json,
-                    now,
-                    rule_id,
-                ),
-            )
-
-        consolidation_id = None
-        if has_retention_gate:
-            anchor = anchor_regime_signature or target_regime
-            chain = _dedupe_preserve_order(
-                regime_chain or ([anchor] if anchor == target_regime else [anchor, target_regime])
-            )
-            consolidation_id = self.db.record_consolidation_run(
-                domain=str(rule["domain"]),
-                regime_chain=chain,
-                target_regime_signature=target_regime,
-                anchor_regime_signature=anchor,
-                retention_score=gate_retention,
-                ood_pass_rate_delta=gate_ood_delta,
-                transfer_delta=round(pass_rate - min_pass_rate, 4),
-                quarantined_rules=[],
-                rollback_count=0,
-                promoted=True,
-                status="promoted_after_replay",
-                run_id=run_id,
-                session_id=env_id,
-            )
-
-        reason = (
-            f"Promoted after replay: matched={matched}, failed={failed}, "
-            f"pass_rate={pass_rate:.2f}."
-        )
-        self.db.log_audit(
-            "candidate_promoted_after_replay",
-            {
-                "rule_id": rule_id,
-                "env_id": env_id,
-                "matched_transitions": matched,
-                "failed_transitions": failed,
-                "pass_rate": round(pass_rate, 4),
-                "new_confidence": new_conf,
-                "consolidation_id": consolidation_id,
-            },
-            run_id=run_id,
-            session_id=env_id,
-        )
-        return ReplayGateResult(
-            rule_id=rule_id,
-            promoted=True,
-            previous_status=prev_status,
-            new_status="active",
-            matched_transitions=matched,
-            failed_transitions=failed,
-            pass_rate=round(pass_rate, 4),
-            reason=reason,
-            evidence_ids=merged_evidence,
-            consolidation_id=consolidation_id,
-        )
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM rules WHERE rule_id=?", (rule_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Rule not found: {rule_id!r}")
+            rule = dict(row)
+            prev = rule["status"]
+            if prev != "candidate":
+                return ReplayGateResult(rule_id, False, prev, prev, 0, 0, 0., "NOT_CANDIDATE", [])
+            regime = rule["regime_signature"]
+            key = _canonical_action_key(rule["action_rule"])
+            existing = _parse_evidence_ids(rule["evidence_ids_json"])
+            discovery_ids = set()
+            discovery_runs = set()
+            # The ledger is authoritative for consolidated candidates. Do not
+            # infer discovery provenance from ambiguous positional evidence IDs.
+            ledger_exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='consolidation_evidence_v3'").fetchone()
+            provenance_complete = bool(ledger_exists)
+            if ledger_exists:
+                rows = conn.execute("""SELECT e.transition_id, t.state_json, t.env_id AS actual_env,
+                    e.env_id AS ledger_env FROM consolidation_evidence_v3 e
+                    LEFT JOIN state_transitions t ON t.id=e.transition_id
+                    WHERE e.domain=? AND e.regime=? AND e.action=?""",
+                    (rule["domain"], regime, rule["action_rule"])).fetchall()
+                for tx in rows:
+                    discovery_ids.add(tx["transition_id"])
+                    st = json.loads(tx["state_json"]) if tx["state_json"] else None
+                    source = st.get("source_run_id") if isinstance(st, dict) else None
+                    if (not isinstance(source, str) or not source.strip()
+                            or tx["actual_env"] != tx["ledger_env"]):
+                        provenance_complete = False
+                    else:
+                        discovery_runs.add(source.strip())
+            expected_source = source_run_id.strip() if isinstance(source_run_id, str) else ""
+            provenance_complete = (provenance_complete and bool(discovery_ids)
+                                   and bool(discovery_runs))
+            source_eligible = (bool(expected_source) and expected_source not in discovery_runs
+                               and isinstance(run_id, str) and bool(run_id.strip())
+                               and expected_source != run_id.strip()
+                               and env_id != rule["source_session_id"])
+            matched = failed = unknown = excluded = 0
+            evidence = []
+            # A holdout must be collected after candidate creation. This also
+            # excludes historical evidence not explicitly listed on the rule.
+            created = datetime.fromisoformat(rule["created_at"])
+            for tx in conn.execute("SELECT id,state_json,action,next_state_json,created_at FROM state_transitions WHERE env_id=? ORDER BY id", (env_id,)):
+                state = json.loads(tx["state_json"])
+                if not isinstance(state, dict):
+                    continue
+                limits = state.get("technical_limits")
+                if compute_regime_signature(limits if isinstance(limits, list) else None) != regime or _canonical_action_key(tx["action"]) != key:
+                    continue
+                source = state.get("source_run_id")
+                if (tx["id"] in discovery_ids or datetime.fromisoformat(tx["created_at"]) <= created
+                        or state.get("evidence_role") != "holdout" or not isinstance(source, str)
+                        or source.strip() != expected_source or not provenance_complete or not source_eligible):
+                    excluded += 1
+                    continue
+                outcome = json.loads(tx["next_state_json"])
+                matched += 1
+                if isinstance(outcome, dict) and (outcome.get("failed") is True or outcome.get("ok") is False or outcome.get("invariant_ok") is False or outcome.get("violations")):
+                    failed += 1
+                    label = "fail"
+                elif isinstance(outcome, dict) and (outcome.get("ok") is True or outcome.get("failed") is False):
+                    label = "ok"
+                else:
+                    unknown += 1
+                    label = "unknown"
+                evidence.append(f"replay_{label}:id:{tx['id']}")
+            rate = (matched-failed-unknown)/matched if matched else 0.
+            retention_ok = not gated or (retention_score >= min_retention_score and ood_pass_rate_delta >= min_ood_delta)
+            passed = matched >= min_support and failed == 0 and unknown == 0 and rate >= min_pass_rate and retention_ok
+            reason = ("PROMOTED_INDEPENDENT_HOLDOUT" if passed else "HOLDOUT_FAILURE" if failed else "UNKNOWN_HOLDOUT_OUTCOME" if unknown else "INSUFFICIENT_INDEPENDENT_HOLDOUT" if matched < min_support else "RETENTION_GATE_REJECTED")
+            now = utc_now_iso()
+            cid = None
+            merged = _dedupe_preserve_order(existing + evidence)
+            if passed:
+                updated = conn.execute("""UPDATE rules SET status='active',confidence=?,evidence_ids_json=?,
+                    rollback_snapshot_json=?,quarantine_reason=NULL,updated_at=? WHERE rule_id=? AND status='candidate'""",
+                    (promoted_confidence if promoted_confidence is not None else rule["confidence"], self.db.scrub_and_dump(merged), flat_rule_snapshot(row), now, rule_id))
+                if updated.rowcount != 1:
+                    raise RuntimeError("Candidate changed during promotion")
+            if gated:
+                cid = str(uuid4())
+                anchor = anchor_regime_signature or regime
+                chain = _dedupe_preserve_order(regime_chain or [anchor, regime])
+                conn.execute("""INSERT INTO consolidation_runs(consolidation_id,domain,regime_chain_json,target_regime_signature,
+                    anchor_regime_signature,retention_score,ood_pass_rate_delta,transfer_delta,quarantined_rules_json,
+                    rollback_count,promoted,status,run_id,session_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)""",
+                    (cid,rule["domain"],self.db.scrub_and_dump(chain),regime,anchor,retention_score,ood_pass_rate_delta,
+                    round(rate-min_pass_rate,4),"[]",int(passed),"promoted_after_replay" if passed else "replay_retention_rejected",run_id,env_id,now))
+                conn.execute("INSERT INTO audit_logs(event_type,run_id,session_id,payload_json,created_at) VALUES(?,?,?,?,?)",
+                    ("consolidation_recorded",run_id,env_id,self.db.scrub_and_dump({"consolidation_id":cid,"promoted":passed}),now))
+            conn.execute("INSERT INTO audit_logs(event_type,run_id,session_id,payload_json,created_at) VALUES(?,?,?,?,?)",
+                ("candidate_promoted_after_replay" if passed else "candidate_replay_rejected",run_id,env_id,
+                self.db.scrub_and_dump({"rule_id":rule_id,"env_id":env_id,"matched_transitions":matched,"failed_transitions":failed,
+                "unknown_transitions":unknown,"excluded_transitions":excluded,"expected_source_run_id":expected_source,"discovery_runs":sorted(discovery_runs),"provenance_complete":provenance_complete,"pass_rate":rate,"reason":reason,"consolidation_id":cid}),now))
+            return ReplayGateResult(rule_id,passed,prev,"active" if passed else prev,matched,failed,round(rate,4),reason,
+                merged if passed else evidence,cid,unknown,excluded)
 
     def get_active_rules(
         self,
