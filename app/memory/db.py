@@ -120,6 +120,15 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return copy.deepcopy(fallback)
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return copy.deepcopy(fallback)
+
+
 def compute_regime_signature(constraints: list[str] | tuple[str, ...] | None) -> str:
     """Deterministic fingerprint for workload/regime constraints (or 'global')."""
     if not constraints:
@@ -182,6 +191,7 @@ class DeltaCoreDB:
 
             conn = sqlite3.connect(self.db_path, timeout=10.0)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 10000")
             try:
                 yield conn
                 conn.commit()
@@ -199,6 +209,8 @@ class DeltaCoreDB:
 
     def init_schema(self) -> None:
         with self.connection() as conn:
+            if self._memory_conn is None:
+                conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA_SQL)
             existing_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(rules)").fetchall()
@@ -253,7 +265,7 @@ class DeltaCoreDB:
                 "event_type": row["event_type"],
                 "run_id": row["run_id"],
                 "session_id": row["session_id"],
-                "payload": json.loads(row["payload_json"]),
+                "payload": _safe_json_loads(row["payload_json"], {}),
                 "created_at": row["created_at"],
             }
             for row in rows
@@ -362,6 +374,8 @@ class DeltaCoreDB:
         *,
         reason: str,
         evidence_ids: list[str] | None = None,
+        run_id: str | None = None,
+        session_id: str | None = None,
     ) -> bool:
         now = utc_now_iso()
         clean_reason = self.scrub_text(reason)
@@ -370,9 +384,10 @@ class DeltaCoreDB:
             if row is None:
                 return False
             snapshot_json = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
-            merged_evidence = list(
-                dict.fromkeys(json.loads(row["evidence_ids_json"] or "[]") + (evidence_ids or []))
-            )
+            existing_evidence = _safe_json_loads(row["evidence_ids_json"], [])
+            if not isinstance(existing_evidence, list):
+                existing_evidence = []
+            merged_evidence = list(dict.fromkeys(existing_evidence + (evidence_ids or [])))
             conn.execute(
                 """
                 UPDATE rules
@@ -391,6 +406,18 @@ class DeltaCoreDB:
                     rule_id,
                 ),
             )
+            regime_sig = row["regime_signature"]
+            source_session = row["source_session_id"]
+        self.log_audit(
+            "rule_quarantined_direct",
+            {
+                "rule_id": rule_id,
+                "reason": clean_reason,
+                "regime_signature": regime_sig,
+            },
+            run_id=run_id,
+            session_id=session_id or source_session,
+        )
         return True
 
     def rollback_rule(
@@ -408,10 +435,16 @@ class DeltaCoreDB:
             ).fetchone()
             if row is None or not row["rollback_snapshot_json"]:
                 return False
-            snap = json.loads(row["rollback_snapshot_json"])
+            snap = _safe_json_loads(row["rollback_snapshot_json"], None)
+            if not isinstance(snap, dict):
+                return False
             current_snapshot = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
-            current_evidence = json.loads(row["evidence_ids_json"] or "[]")
-            snap_evidence = json.loads(snap.get("evidence_ids_json") or "[]")
+            current_evidence = _safe_json_loads(row["evidence_ids_json"], [])
+            snap_evidence = _safe_json_loads(snap.get("evidence_ids_json"), [])
+            if not isinstance(current_evidence, list):
+                current_evidence = []
+            if not isinstance(snap_evidence, list):
+                snap_evidence = []
             merged_evidence = list(dict.fromkeys(snap_evidence + current_evidence))
             conn.execute(
                 """
@@ -467,6 +500,8 @@ class DeltaCoreDB:
         include_global_fallback: bool = True,
         statuses: tuple[str, ...] = ("active",),
     ) -> list[dict[str, Any]]:
+        if not statuses:
+            return []
         placeholders = ",".join("?" for _ in statuses)
         regimes = [regime_signature]
         if include_global_fallback and regime_signature != "global":
@@ -570,6 +605,7 @@ class DeltaCoreDB:
         *,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
         with self.connection() as conn:
             rows = conn.execute(
                 """
@@ -578,19 +614,19 @@ class DeltaCoreDB:
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
                 """,
-                (domain, int(limit)),
+                (domain, safe_limit),
             ).fetchall()
         return [
             {
                 "consolidation_id": row["consolidation_id"],
                 "domain": row["domain"],
-                "regime_chain": json.loads(row["regime_chain_json"] or "[]"),
+                "regime_chain": _safe_json_loads(row["regime_chain_json"], []),
                 "target_regime_signature": row["target_regime_signature"],
                 "anchor_regime_signature": row["anchor_regime_signature"],
                 "retention_score": float(row["retention_score"]),
                 "ood_pass_rate_delta": float(row["ood_pass_rate_delta"]),
                 "transfer_delta": float(row["transfer_delta"]),
-                "quarantined_rules": json.loads(row["quarantined_rules_json"] or "[]"),
+                "quarantined_rules": _safe_json_loads(row["quarantined_rules_json"], []),
                 "rollback_count": int(row["rollback_count"]),
                 "promoted": bool(row["promoted"]),
                 "status": row["status"],
@@ -657,9 +693,9 @@ class SQLiteTransitionStore:
             ).fetchall()
         return [
             {
-                "state": copy.deepcopy(json.loads(row["state_json"])),
+                "state": copy.deepcopy(_safe_json_loads(row["state_json"], {})),
                 "action": row["action"],
-                "next_state": copy.deepcopy(json.loads(row["next_state_json"])),
+                "next_state": copy.deepcopy(_safe_json_loads(row["next_state_json"], {})),
             }
             for row in rows
         ]

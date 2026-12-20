@@ -90,25 +90,33 @@ class PredictionErrorController:
         mdl_refactor_interval: int = 10,
         sandbox_timeout_sec: float = 3.0,
     ) -> None:
+        if max_patch_retries < 1:
+            raise ValueError("max_patch_retries must be at least 1.")
+        if sandbox_timeout_sec <= 0:
+            raise ValueError("sandbox_timeout_sec must be positive.")
+
         self.env = env
         self.patcher = patcher
         self.guardrails = guardrails
-        self.models_dir = Path(models_dir)
+        self.models_dir = Path(models_dir).resolve()
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.store = transition_store or InMemoryTransitionStore()
-        self.run_id = run_id
-        self.max_patch_retries = max_patch_retries
-        self.mdl_refactor_interval = mdl_refactor_interval
-        self.sandbox_timeout_sec = sandbox_timeout_sec
+        self.run_id = run_id.strip() or "ewm-default"
+        self.max_patch_retries = int(max_patch_retries)
+        self.mdl_refactor_interval = int(mdl_refactor_interval)
+        self.sandbox_timeout_sec = float(sandbox_timeout_sec)
 
         self.model_version = 1
         self.model_code = initial_model_code
         self.model_path = self._write_version(self.model_version, self.model_code)
 
     def _write_version(self, version: int, code: str) -> Path:
-        path = self.models_dir / f"world_model_v{version}.py"
-        path.write_text(code, encoding="utf-8")
-        return path
+        safe_version = max(1, int(version))
+        candidate_path = (self.models_dir / f"world_model_v{safe_version}.py").resolve()
+        if candidate_path.parent != self.models_dir:
+            raise ValueError("Resolved model path escaped models_dir.")
+        candidate_path.write_text(code, encoding="utf-8")
+        return candidate_path
 
     def _commit_model(self, code: str) -> Path:
         self.model_version += 1
@@ -162,10 +170,11 @@ class PredictionErrorController:
                 model_path=str(self.model_path),
                 transition_count=len(transitions),
                 goal_reached=self.env.is_goal_reached(),
+                diagnostics={"verified_transitions": len(transitions)},
             )
 
         diff_report = f"Action={action} | Predicted={predicted_state} | Actual={actual_state}"
-        patch_run_key = f"{self.run_id}:patch:{len(transitions)}"
+        patch_run_key = f"{self.run_id}:patch:{self.model_version}:{len(transitions)}"
 
         for attempt in range(1, self.max_patch_retries + 1):
             candidate_code = await self.patcher.propose_patch(
@@ -205,7 +214,10 @@ class PredictionErrorController:
                     model_path=str(self.model_path),
                     transition_count=len(transitions),
                     goal_reached=self.env.is_goal_reached(),
-                    diagnostics={"verified_transitions": result.total_count},
+                    diagnostics={
+                        "verified_transitions": result.total_count,
+                        "mdl_refactored": refactored,
+                    },
                 )
             diff_report = result.first_failure_diff
 

@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
+from app.memory.db import compute_regime_signature
 from app.pipeline.extractor import ExtractedConstraints
 
 SubGoalStatus = Literal["pending", "completed", "failed", "skipped"]
+
+_MAX_GOAL_NOTES = 10
 
 
 class SubGoalNotFoundError(LookupError):
@@ -57,7 +60,7 @@ class HierarchicalPlanner:
     def __init__(self, *, max_consecutive_failures: int = 2) -> None:
         if max_consecutive_failures < 1:
             raise ValueError("max_consecutive_failures must be at least 1.")
-        self.max_consecutive_failures = max_consecutive_failures
+        self.max_consecutive_failures = int(max_consecutive_failures)
 
     def decompose(
         self,
@@ -69,17 +72,21 @@ class HierarchicalPlanner:
         if custom_steps is not None:
             if not custom_steps:
                 raise ValueError("custom_steps cannot be empty.")
-            goals = tuple(
-                SubGoal(id=f"sg-{idx}", title=title, objective=obj)
-                for idx, (title, obj) in enumerate(custom_steps, start=1)
-            )
+            goals: list[SubGoal] = []
+            for idx, (title, obj) in enumerate(custom_steps, start=1):
+                clean_title = title.strip()
+                clean_obj = obj.strip()
+                if not clean_title or not clean_obj:
+                    raise ValueError("custom_steps entries must have non-empty title and objective.")
+                goals.append(SubGoal(id=f"sg-{idx}", title=clean_title, objective=clean_obj))
+            goal_tuple = tuple(goals)
         else:
             limit_note = (
                 constraints.technical_limits[0]
                 if constraints.technical_limits
                 else "standard environment limits"
             )
-            goals = (
+            goal_tuple = (
                 SubGoal(
                     id="sg-1",
                     title="Baseline & Constraint Discovery",
@@ -112,11 +119,16 @@ class HierarchicalPlanner:
                 ),
             )
 
+        regime_sig = compute_regime_signature(constraints.technical_limits)
         return ExecutionPlan(
             domain=constraints.domain,
             objective=constraints.objective,
-            sub_goals=goals,
-            metadata={"timeline": constraints.timeline, "geography": constraints.geography},
+            sub_goals=goal_tuple,
+            metadata={
+                "timeline": constraints.timeline,
+                "geography": constraints.geography,
+                "regime_signature": regime_sig,
+            },
         )
 
     def record_outcome(
@@ -137,7 +149,11 @@ class HierarchicalPlanner:
             raise SubGoalNotFoundError(f"Sub-goal '{sub_goal_id}' not found in plan.")
 
         target = plan.sub_goals[target_index]
-        updated_notes = (*target.notes, detail) if detail else target.notes
+        updated_notes = (
+            (*target.notes, detail.strip())[-_MAX_GOAL_NOTES:]
+            if detail and detail.strip()
+            else target.notes
+        )
         updated_goal = replace(
             target,
             attempts=target.attempts + 1,
@@ -147,6 +163,7 @@ class HierarchicalPlanner:
 
         goals_list = list(plan.sub_goals)
         goals_list[target_index] = updated_goal
+        meta_copy = dict(plan.metadata)
 
         if success:
             return (
@@ -154,6 +171,7 @@ class HierarchicalPlanner:
                     plan,
                     sub_goals=tuple(goals_list),
                     consecutive_failures=0,
+                    metadata=meta_copy,
                 ),
                 False,
             )
@@ -165,12 +183,13 @@ class HierarchicalPlanner:
                     plan,
                     sub_goals=tuple(goals_list),
                     consecutive_failures=new_streak,
+                    metadata=meta_copy,
                 ),
                 False,
             )
 
         # Course-correction triggered: retire stalled goal and insert an alternate strategy step.
-        reason = detail or "repeated execution failure"
+        reason = detail.strip() or "repeated execution failure"
         failed_goal = replace(updated_goal, status="failed")
         goals_list[target_index] = failed_goal
 
@@ -198,6 +217,7 @@ class HierarchicalPlanner:
                 revision=new_revision,
                 consecutive_failures=0,
                 replan_history=(*plan.replan_history, history_entry),
+                metadata=meta_copy,
             ),
             True,
         )

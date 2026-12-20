@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from app.core.guardrails import GuardrailEngine
 from app.core.llm_router import LLMRouter
+from app.memory.db import compute_regime_signature
 from app.pipeline.extractor import ConstraintExtractor
 from app.pipeline.generator import DivergentGenerator
 from app.pipeline.judge import RealityCheckJudge
@@ -15,6 +16,7 @@ from app.pipeline.planner import ExecutionPlan, HierarchicalPlanner
 from app.schemas import AdvisoryRequest, AdvisoryResponse, SolutionCandidate
 
 _RULE_ID_RE = re.compile(r"^\[([^|\]]+)\|")
+_MAX_FEEDBACK_ITEMS = 12
 
 
 class AdvisoryOrchestrator:
@@ -56,22 +58,31 @@ class AdvisoryOrchestrator:
         return [f"Transferred verified rule: {rule}" for rule in bounded]
 
     @staticmethod
-    def _count_transferred_rules(
+    def _extract_transferred_rule_ids(
         transferred_rules: Sequence[str],
-        seed_feedback: Sequence[str],
         regime_matched_rules: Sequence[Mapping[str, object]] | None = None,
-    ) -> int:
+    ) -> list[str]:
         rule_ids: set[str] = set()
         for rule in regime_matched_rules or ():
             rid = rule.get("rule_id")
             if rid:
-                rule_ids.add(str(rid))
+                rule_ids.add(str(rid).strip())
         for item in transferred_rules:
             if not item or not item.strip():
                 continue
             match = _RULE_ID_RE.match(item.strip())
             if match:
                 rule_ids.add(match.group(1).strip())
+        return sorted(rule_ids)
+
+    @classmethod
+    def _count_transferred_rules(
+        cls,
+        transferred_rules: Sequence[str],
+        seed_feedback: Sequence[str],
+        regime_matched_rules: Sequence[Mapping[str, object]] | None = None,
+    ) -> int:
+        rule_ids = cls._extract_transferred_rule_ids(transferred_rules, regime_matched_rules)
         if rule_ids:
             return len(rule_ids)
         return max(len(seed_feedback), len(regime_matched_rules or ()))
@@ -118,10 +129,16 @@ class AdvisoryOrchestrator:
     ) -> AdvisoryResponse:
         active_run_id = run_id or str(uuid4())
         constraints = self.extractor.extract(payload)
+        limits = getattr(constraints, "technical_limits", None)
+        regime_signature = compute_regime_signature(limits if isinstance(limits, list) else None)
         plan = self.planner.decompose(constraints)
         active_goal = plan.next_pending()
 
         seed_feedback = self._build_seed_feedback(transferred_rules)
+        transferred_rule_ids = self._extract_transferred_rule_ids(
+            transferred_rules,
+            regime_matched_rules,
+        )
         transferred_rule_count = self._count_transferred_rules(
             transferred_rules,
             seed_feedback,
@@ -131,6 +148,16 @@ class AdvisoryOrchestrator:
         best_seen: dict[str, SolutionCandidate] = {}
         attempts_run = 0
         course_corrections = 0
+
+        base_diagnostics: dict[str, object] = {
+            "provider": self.router.settings.llm_provider,
+            "domain": constraints.domain,
+            "regime_signature": regime_signature,
+            "min_score_threshold": self.min_score_threshold,
+            "transferred_rule_count": transferred_rule_count,
+            "transferred_rule_ids": transferred_rule_ids,
+            "judge_isolated": True,
+        }
 
         for attempt in range(1, self.max_retries + 1):
             attempts_run = attempt
@@ -184,15 +211,11 @@ class AdvisoryOrchestrator:
                     retries_used=attempt - 1,
                     fallback_used=False,
                     diagnostics={
-                        "provider": self.router.settings.llm_provider,
-                        "domain": constraints.domain,
+                        **base_diagnostics,
                         "attempts_run": attempts_run,
                         "evaluated_candidates": len(judgement.scored_candidates),
                         "passing_count": len(judgement.passing_candidates),
-                        "min_score_threshold": self.min_score_threshold,
-                        "transferred_rule_count": transferred_rule_count,
                         "course_corrections": course_corrections,
-                        "judge_isolated": True,
                         **self._plan_diagnostics(plan),
                     },
                 )
@@ -208,9 +231,10 @@ class AdvisoryOrchestrator:
                     course_corrections += 1
                     active_goal = plan.next_pending()
 
+            bounded_judge_feedback = list(judgement.rejection_feedback)[-_MAX_FEEDBACK_ITEMS:]
             rejection_feedback = [
                 *seed_feedback,
-                *judgement.rejection_feedback,
+                *bounded_judge_feedback,
                 *(
                     [f"Course correction active: {plan.replan_history[-1]}"]
                     if plan.replan_history
@@ -236,15 +260,11 @@ class AdvisoryOrchestrator:
             retries_used=max(0, attempts_run - 1),
             fallback_used=True,
             diagnostics={
-                "provider": self.router.settings.llm_provider,
-                "domain": constraints.domain,
+                **base_diagnostics,
                 "attempts_run": attempts_run,
                 "passing_count": passing_in_fallback,
-                "min_score_threshold": self.min_score_threshold,
-                "transferred_rule_count": transferred_rule_count,
                 "course_corrections": course_corrections,
                 "fallback_reason": "insufficient_candidates_meeting_threshold",
-                "judge_isolated": True,
                 **self._plan_diagnostics(plan),
             },
         )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -31,6 +32,18 @@ class RuleRevisionResult:
     consolidation_id: str | None = None
 
 
+def _parse_evidence_ids(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if item]
+
+
 class RuleRevisor:
     """Adjusts symbolic rule confidence, quarantines drift, gates promotion, and prunes."""
 
@@ -46,14 +59,20 @@ class RuleRevisor:
         min_retention_score: float = 0.90,
         min_ood_delta: float = -0.05,
     ) -> None:
+        if max_failures_to_prune < 1:
+            raise ValueError("max_failures_to_prune must be at least 1.")
+        if not (0.0 <= min_retention_score <= 1.0):
+            raise ValueError("min_retention_score must be between 0.0 and 1.0.")
+        if not (-1.0 <= min_ood_delta <= 1.0):
+            raise ValueError("min_ood_delta must be between -1.0 and 1.0.")
         self.db = db
-        self.downgrade_step = downgrade_step
-        self.success_boost = success_boost
-        self.downgrade_threshold = downgrade_threshold
-        self.prune_threshold = prune_threshold
-        self.max_failures_to_prune = max_failures_to_prune
-        self.min_retention_score = min_retention_score
-        self.min_ood_delta = min_ood_delta
+        self.downgrade_step = max(0.0, float(downgrade_step))
+        self.success_boost = max(0.0, float(success_boost))
+        self.downgrade_threshold = float(downgrade_threshold)
+        self.prune_threshold = float(prune_threshold)
+        self.max_failures_to_prune = int(max_failures_to_prune)
+        self.min_retention_score = float(min_retention_score)
+        self.min_ood_delta = float(min_ood_delta)
 
     def apply_feedback(
         self,
@@ -64,6 +83,8 @@ class RuleRevisor:
         run_id: str | None = None,
         evidence_ids: list[str] | None = None,
     ) -> RuleRevisionResult:
+        if outcome not in ("success", "failure"):
+            raise ValueError("outcome must be 'success' or 'failure'.")
         clean_reason = self.db.scrub_text(reason)
         extra_evidence = [e for e in (evidence_ids or []) if e]
         if run_id:
@@ -81,7 +102,7 @@ class RuleRevisor:
             regime_sig = str(row["regime_signature"] or "global")
 
             snapshot_json = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
-            existing_evidence = json.loads(row["evidence_ids_json"] or "[]")
+            existing_evidence = _parse_evidence_ids(row["evidence_ids_json"])
             merged_evidence = list(dict.fromkeys([*existing_evidence, *extra_evidence]))
             evidence_json = self.db.scrub_and_dump(merged_evidence)
 
@@ -183,7 +204,7 @@ class RuleRevisor:
             regime_sig = str(row["regime_signature"] or "global")
 
             snapshot_json = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
-            existing_evidence = json.loads(row["evidence_ids_json"] or "[]")
+            existing_evidence = _parse_evidence_ids(row["evidence_ids_json"])
             merged_evidence = list(dict.fromkeys([*existing_evidence, *extra_evidence]))
             evidence_json = self.db.scrub_and_dump(merged_evidence)
             new_status = "pruned" if prev_status == "pruned" else "quarantined"
@@ -249,6 +270,8 @@ class RuleRevisor:
         evidence_ids: list[str] | None = None,
     ) -> RuleRevisionResult:
         """Promote a rule to active only if it passes retention and OOD-delta gates."""
+        if not (math.isfinite(retention_score) and math.isfinite(ood_pass_rate_delta)):
+            raise ValueError("retention_score and ood_pass_rate_delta must be finite numbers.")
         clean_reason = self.db.scrub_text(reason)
         extra_evidence = [e for e in (evidence_ids or []) if e]
         if run_id:
@@ -273,7 +296,7 @@ class RuleRevisor:
             failures = int(row["failure_count"])
 
             snapshot_json = json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
-            existing_evidence = json.loads(row["evidence_ids_json"] or "[]")
+            existing_evidence = _parse_evidence_ids(row["evidence_ids_json"])
             merged_evidence = list(dict.fromkeys([*existing_evidence, *extra_evidence]))
             evidence_json = self.db.scrub_and_dump(merged_evidence)
 

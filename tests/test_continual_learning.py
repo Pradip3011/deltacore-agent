@@ -72,6 +72,58 @@ def test_retention_gate_promote_quarantine_and_rollback() -> None:
         db.close()
 
 
+def test_regime_isolation_and_replay_rejection() -> None:
+    db = DeltaCoreDB("sqlite:///:memory:")
+    try:
+        graph = SymbolicStateGraph(db)
+        reg_a = compute_regime_signature(["regime_a"])
+        reg_b = compute_regime_signature(["regime_b"])
+
+        graph.record_rule(
+            domain="ops",
+            condition_pattern="high_cpu",
+            action_rule="scale_a",
+            regime_signature=reg_a,
+            rule_id="rule_a",
+        )
+        graph.record_rule(
+            domain="ops",
+            condition_pattern="baseline",
+            action_rule="noop",
+            regime_signature="global",
+            rule_id="rule_global",
+        )
+
+        rules_b = graph.get_active_rules("ops", regime_signature=reg_b, include_global=True)
+        ids_b = {r["rule_id"] for r in rules_b}
+        assert "rule_a" not in ids_b
+        assert "rule_global" in ids_b
+
+        store = SQLiteTransitionStore(db, env_id="env-replay-fail")
+        store.log_transition({"technical_limits": ["regime_b"]}, "scale_b", {"failed": False})
+        store.log_transition({"technical_limits": ["regime_b"]}, "scale_b", {"failed": True})
+        store.log_transition({"technical_limits": ["regime_b"]}, "scale_b", {"failed": False})
+
+        db.upsert_regime_rule(
+            rule_id="cand_b",
+            domain="ops",
+            condition_pattern="high_cpu",
+            action_rule="scale_b",
+            regime_signature=reg_b,
+            status="candidate",
+        )
+        replay = graph.replay_and_promote_candidate(
+            "cand_b",
+            env_id="env-replay-fail",
+            min_support=3,
+            min_pass_rate=1.0,
+        )
+        assert replay.promoted is False
+        assert replay.new_status == "candidate"
+    finally:
+        db.close()
+
+
 def test_consolidator_quarantines_conflicting_bucket() -> None:
     db = DeltaCoreDB("sqlite:///:memory:")
     try:

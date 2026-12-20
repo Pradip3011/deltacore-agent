@@ -43,7 +43,8 @@ class PostToolContradictionHook:
     def _has_explicit_violation_match(rule_id: str, action_text: str, violations_text: str) -> bool:
         if not violations_text:
             return False
-        if rule_id.lower() in violations_text:
+        rid = rule_id.strip().lower()
+        if rid and re.search(rf"(?<![a-z0-9_]){re.escape(rid)}(?![a-z0-9_])", violations_text):
             return True
         tokens = [
             tok
@@ -73,23 +74,36 @@ class PostToolContradictionHook:
             include_global=True,
         )
 
+        # Deduplicate overlapping rules while preserving priority order.
+        unique_rules: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for rule in active_rules:
+            rid = str(rule.get("rule_id") or "").strip()
+            if not rid or rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            unique_rules.append(rule)
+
         failed = bool(result.get("ok") is False or result.get("failed") is True)
         invariant_ok = bool(result.get("invariant_ok", True))
-        violations = [
-            str(v).strip()
-            for v in (result.get("violations") or [])
-            if str(v).strip()
-        ]
+        raw_violations = result.get("violations")
+        violations = (
+            [str(v).strip() for v in raw_violations if str(v).strip()]
+            if isinstance(raw_violations, list)
+            else []
+        )
         violations_text = " ".join(violations).lower()
 
         quarantined: list[str] = []
         reasons: dict[str, str] = {}
-        ev_list = list(dict.fromkeys(evidence_ids or []))
+        ev_list = list(dict.fromkeys([e for e in (evidence_ids or []) if e]))
         if run_id:
-            ev_list.append(f"run:{run_id}")
+            run_ev = f"run:{run_id}"
+            if run_ev not in ev_list:
+                ev_list.append(run_ev)
 
         if failed or not invariant_ok or violations:
-            for rule in active_rules:
+            for rule in unique_rules:
                 rule_id = str(rule["rule_id"])
                 rule_regime = str(rule.get("regime_signature") or "global")
                 action_text = str(rule.get("action_rule") or "")
@@ -156,7 +170,7 @@ class PostToolContradictionHook:
             return ContradictionReport(
                 domain=domain,
                 regime_signature=target_regime,
-                checked_rules=len(active_rules),
+                checked_rules=len(unique_rules),
                 quarantined_rule_ids=quarantined,
                 reasons=reasons,
                 consolidation_id=consolidation_id,
@@ -165,7 +179,7 @@ class PostToolContradictionHook:
         return ContradictionReport(
             domain=domain,
             regime_signature=target_regime,
-            checked_rules=len(active_rules),
+            checked_rules=len(unique_rules),
             quarantined_rule_ids=[],
             reasons={},
             consolidation_id=None,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -21,6 +22,22 @@ def _canonical_action_key(action_text: str) -> str:
         if prefix and " " not in prefix:
             return prefix
     return cleaned
+
+
+def _parse_evidence_ids(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if item]
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(item for item in items if item))
 
 
 @dataclass(frozen=True)
@@ -71,8 +88,8 @@ class SymbolicStateGraph:
         evidence_ids: list[str] | None = None,
     ) -> str:
         """Persist or replace a verified symbolic rule after PII scrubbing."""
-        if not 0.0 <= confidence <= 1.0:
-            raise ValueError("confidence must be between 0.0 and 1.0.")
+        if not (math.isfinite(confidence) and 0.0 <= confidence <= 1.0):
+            raise ValueError("confidence must be a finite number between 0.0 and 1.0.")
 
         rid = rule_id or str(uuid4())
         now = utc_now_iso()
@@ -80,7 +97,7 @@ class SymbolicStateGraph:
         clean_cond = self.db.scrub_text(condition_pattern.strip())
         clean_action = self.db.scrub_text(action_rule.strip())
         clean_regime = self.db.scrub_text((regime_signature or "global").strip())
-        evidence_json = self.db.scrub_and_dump(evidence_ids or [])
+        evidence_json = self.db.scrub_and_dump(_dedupe_preserve_order(evidence_ids or []))
 
         with self.db.connection() as conn:
             existing = conn.execute(
@@ -118,7 +135,7 @@ class SymbolicStateGraph:
                     clean_domain,
                     clean_cond,
                     clean_action,
-                    confidence,
+                    float(confidence),
                     source_session_id,
                     clean_regime,
                     evidence_json,
@@ -133,7 +150,7 @@ class SymbolicStateGraph:
                 "rule_id": rid,
                 "domain": clean_domain,
                 "regime_signature": clean_regime,
-                "confidence": confidence,
+                "confidence": float(confidence),
             },
             session_id=source_session_id,
         )
@@ -183,14 +200,7 @@ class SymbolicStateGraph:
         min_retention_score: float = 0.90,
         min_ood_delta: float = -0.05,
     ) -> ReplayGateResult:
-        """Replay a candidate rule against stored transitions before promoting to 'active'.
-
-        Promotion requires:
-- Existing rule with status == 'candidate'
-- At least `min_support` transitions in `env_id` matching regime_signature and canonical action key
-- pass_rate >= `min_pass_rate` (transitions where next_state.get('failed') is falsy)
-- Optional retention gate when `retention_score` and `ood_pass_rate_delta` are provided
-        """
+        """Replay a candidate rule against stored transitions before promoting to 'active'."""
         rule = self.get_rule(rule_id)
         if rule is None:
             raise ValueError(f"Rule not found: {rule_id!r}")
@@ -209,6 +219,15 @@ class SymbolicStateGraph:
                 evidence_ids=[],
             )
 
+        has_retention_gate = retention_score is not None and ood_pass_rate_delta is not None
+        gate_retention = 0.0
+        gate_ood_delta = 0.0
+        if has_retention_gate:
+            gate_retention = float(retention_score)
+            gate_ood_delta = float(ood_pass_rate_delta)
+            if not (math.isfinite(gate_retention) and math.isfinite(gate_ood_delta)):
+                raise ValueError("retention_score and ood_pass_rate_delta must be finite numbers.")
+
         store = SQLiteTransitionStore(self.db, env_id=env_id)
         transitions = store.get_all_transitions()
         target_regime = str(rule.get("regime_signature") or "global")
@@ -222,7 +241,7 @@ class SymbolicStateGraph:
         for idx, item in enumerate(transitions):
             state = item.get("state") or {}
             action = str(item.get("action") or "").strip()
-            limits = state.get("technical_limits")
+            limits = state.get("technical_limits") if isinstance(state, dict) else None
             tx_regime = compute_regime_signature(limits if isinstance(limits, list) else None)
             action_matches = (
                 action == target_action
@@ -232,7 +251,7 @@ class SymbolicStateGraph:
                 continue
 
             matched += 1
-            next_state = item.get("next_state") or {}
+            next_state = item.get("next_state") if isinstance(item.get("next_state"), dict) else {}
             if bool(next_state.get("failed")):
                 failed += 1
                 replay_evidence.append(f"replay_fail:{env_id}:{idx}")
@@ -240,20 +259,20 @@ class SymbolicStateGraph:
                 replay_evidence.append(f"replay_ok:{env_id}:{idx}")
 
         pass_rate = 0.0 if matched == 0 else (matched - failed) / matched
-        replay_passed = matched >= max(1, min_support) and pass_rate >= min_pass_rate
+        replay_passed = matched >= max(1, int(min_support)) and pass_rate >= float(min_pass_rate)
 
         retention_passed = True
-        if retention_score is not None and ood_pass_rate_delta is not None:
+        if has_retention_gate:
             retention_passed = self.db.passes_retention_gate(
-                retention_score=float(retention_score),
-                ood_pass_rate_delta=float(ood_pass_rate_delta),
+                retention_score=gate_retention,
+                ood_pass_rate_delta=gate_ood_delta,
                 min_retention=min_retention_score,
                 min_delta=min_ood_delta,
             )
 
         passed = replay_passed and retention_passed
-        existing_evidence = json.loads(rule.get("evidence_ids_json") or "[]")
-        merged_evidence = list(dict.fromkeys(existing_evidence + replay_evidence))
+        existing_evidence = _parse_evidence_ids(rule.get("evidence_ids_json"))
+        merged_evidence = _dedupe_preserve_order(existing_evidence + replay_evidence)
 
         if not passed:
             if not replay_passed:
@@ -263,22 +282,24 @@ class SymbolicStateGraph:
                 )
             else:
                 reason = (
-                    f"Retention gate rejected: retention={float(retention_score):.4f} "
-                    f"(min={min_retention_score:.4f}), ood_delta={float(ood_pass_rate_delta):.4f} "
+                    f"Retention gate rejected: retention={gate_retention:.4f} "
+                    f"(min={min_retention_score:.4f}), ood_delta={gate_ood_delta:.4f} "
                     f"(min={min_ood_delta:.4f})."
                 )
 
             consolidation_id: str | None = None
-            if retention_score is not None and ood_pass_rate_delta is not None:
+            if has_retention_gate:
                 anchor = anchor_regime_signature or target_regime
-                chain = regime_chain or ([anchor] if anchor == target_regime else [anchor, target_regime])
+                chain = _dedupe_preserve_order(
+                    regime_chain or ([anchor] if anchor == target_regime else [anchor, target_regime])
+                )
                 consolidation_id = self.db.record_consolidation_run(
                     domain=str(rule["domain"]),
                     regime_chain=chain,
                     target_regime_signature=target_regime,
                     anchor_regime_signature=anchor,
-                    retention_score=float(retention_score),
-                    ood_pass_rate_delta=float(ood_pass_rate_delta),
+                    retention_score=gate_retention,
+                    ood_pass_rate_delta=gate_ood_delta,
                     transfer_delta=round(pass_rate - min_pass_rate, 4),
                     quarantined_rules=[rule_id],
                     rollback_count=0,
@@ -317,11 +338,10 @@ class SymbolicStateGraph:
             )
 
         now = utc_now_iso()
-        new_conf = (
-            float(promoted_confidence)
-            if promoted_confidence is not None
-            else float(rule["confidence"])
-        )
+        raw_conf = float(promoted_confidence) if promoted_confidence is not None else float(rule["confidence"])
+        if not math.isfinite(raw_conf):
+            raise ValueError("promoted_confidence must be a finite number.")
+        new_conf = round(max(0.0, min(1.0, raw_conf)), 4)
         snapshot_json = json.dumps(rule, ensure_ascii=False, sort_keys=True)
 
         with self.db.connection() as conn:
@@ -345,16 +365,18 @@ class SymbolicStateGraph:
             )
 
         consolidation_id = None
-        if retention_score is not None and ood_pass_rate_delta is not None:
+        if has_retention_gate:
             anchor = anchor_regime_signature or target_regime
-            chain = regime_chain or ([anchor] if anchor == target_regime else [anchor, target_regime])
+            chain = _dedupe_preserve_order(
+                regime_chain or ([anchor] if anchor == target_regime else [anchor, target_regime])
+            )
             consolidation_id = self.db.record_consolidation_run(
                 domain=str(rule["domain"]),
                 regime_chain=chain,
                 target_regime_signature=target_regime,
                 anchor_regime_signature=anchor,
-                retention_score=float(retention_score),
-                ood_pass_rate_delta=float(ood_pass_rate_delta),
+                retention_score=gate_retention,
+                ood_pass_rate_delta=gate_ood_delta,
                 transfer_delta=round(pass_rate - min_pass_rate, 4),
                 quarantined_rules=[],
                 rollback_count=0,
@@ -418,6 +440,7 @@ class SymbolicStateGraph:
             if include_global and target_regime != "global"
             else [target_regime]
         )
+        safe_limit = max(1, min(int(limit), 200))
 
         domain_placeholders = ",".join("?" for _ in domains)
         regime_placeholders = ",".join("?" for _ in regimes)
@@ -433,9 +456,9 @@ class SymbolicStateGraph:
         params: list[Any] = [
             *domains,
             *regimes,
-            min_confidence,
+            float(min_confidence),
             target_regime,
-            limit,
+            safe_limit,
         ]
         with self.db.connection() as conn:
             rows = conn.execute(query, params).fetchall()

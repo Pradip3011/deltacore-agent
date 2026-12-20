@@ -136,7 +136,8 @@ def _demote_domain_bleed(response: AdvisoryResponse, objective: str) -> None:
             text = f"{candidate.title} {candidate.summary} {candidate.first_experiment}".lower()
             if any(term in text and term not in obj_lower for term in forbidden_terms):
                 if candidate.score is not None and candidate.score.overall > _DOMAIN_BLEED_SCORE_CAP:
-                    ratio = _DOMAIN_BLEED_SCORE_CAP / candidate.score.overall
+                    overall = float(candidate.score.overall)
+                    ratio = _DOMAIN_BLEED_SCORE_CAP / overall if overall > 0 else 0.0
                     candidate.score = candidate.score.model_copy(
                         update={
                             "feasibility": round(candidate.score.feasibility * ratio, 2),
@@ -228,6 +229,7 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
     response = await orchestrator.run(
         payload,
         transferred_rules=transferred_rules,
+        regime_matched_rules=regime_rules,
     )
 
     provisional_cold_start = _enforce_falsifiers_on_response(
@@ -286,13 +288,16 @@ async def create_advisory(payload: AdvisoryRequest, request: Request) -> Advisor
 async def submit_feedback(payload: FeedbackRequest, request: Request) -> FeedbackResponse:
     revisor: RuleRevisor = request.app.state.rule_revisor
     evidence_ids = getattr(payload, "evidence_ids", None)
-    result = revisor.apply_feedback(
-        payload.rule_id,
-        outcome=payload.outcome,
-        reason=payload.reason,
-        run_id=payload.run_id,
-        evidence_ids=evidence_ids,
-    )
+    try:
+        result = revisor.apply_feedback(
+            payload.rule_id,
+            outcome=payload.outcome,
+            reason=payload.reason,
+            run_id=payload.run_id,
+            evidence_ids=evidence_ids,
+        )
+    except RuleNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     return FeedbackResponse(
         rule_id=result.rule_id,
         previous_status=result.previous_status,
@@ -310,6 +315,12 @@ async def promote_candidate_rule_endpoint(
     payload: ReplayPromoteRequest,
     request: Request,
 ) -> ReplayPromoteResponse:
+    if (payload.retention_score is None) != (payload.ood_pass_rate_delta is None):
+        raise HTTPException(
+            status_code=422,
+            detail="retention_score and ood_pass_rate_delta must both be provided or both omitted.",
+        )
+
     state_graph: SymbolicStateGraph = request.app.state.state_graph
     try:
         result = state_graph.replay_and_promote_candidate(
@@ -350,12 +361,15 @@ async def quarantine_rule_endpoint(
     request: Request,
 ) -> RuleActionResponse:
     revisor: RuleRevisor = request.app.state.rule_revisor
-    result = revisor.quarantine_on_contradiction(
-        rule_id,
-        reason=payload.reason,
-        run_id=payload.run_id,
-        evidence_ids=payload.evidence_ids,
-    )
+    try:
+        result = revisor.quarantine_on_contradiction(
+            rule_id,
+            reason=payload.reason,
+            run_id=payload.run_id,
+            evidence_ids=payload.evidence_ids,
+        )
+    except RuleNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     return RuleActionResponse(
         rule_id=result.rule_id,
         status=result.new_status,
@@ -376,7 +390,7 @@ async def rollback_rule_endpoint(rule_id: str, request: Request) -> RuleActionRe
     with db.connection() as conn:
         row = conn.execute("SELECT * FROM rules WHERE rule_id = ?", (rule_id,)).fetchone()
     if row is None:
-        raise RuleNotFoundError(f"Rule '{rule_id}' not found.")
+        raise HTTPException(status_code=404, detail=f"Rule '{rule_id}' not found.")
     return RuleActionResponse(
         rule_id=rule_id,
         status=str(row["status"]),
