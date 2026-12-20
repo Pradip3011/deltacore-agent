@@ -28,3 +28,5 @@ workspace/traces/*.json
 *.egg-info/
 build/
 dist/
+
+*.code-workspace
