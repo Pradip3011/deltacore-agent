@@ -193,6 +193,19 @@ def resolve_sqlite_path(database_url: str) -> str:
 
 ARCHIVE_SCHEMA_V32 = "\nCREATE TABLE IF NOT EXISTS memory_archive_v32 (\n rule_id TEXT PRIMARY KEY, archived_at TEXT NOT NULL, snapshot_json TEXT NOT NULL,\n validation_json TEXT NOT NULL\n);\nCREATE TRIGGER IF NOT EXISTS memory_archive_insert_guard_v32 BEFORE INSERT ON rules\nWHEN NEW.status='archived' OR EXISTS(SELECT 1 FROM memory_archive_v32 a WHERE a.rule_id=NEW.rule_id)\nBEGIN SELECT RAISE(ABORT,'archived identity cannot be inserted'); END;\nCREATE TRIGGER IF NOT EXISTS memory_archive_update_guard_v32 BEFORE UPDATE ON rules\nWHEN (EXISTS(SELECT 1 FROM memory_archive_v32 a WHERE a.rule_id=OLD.rule_id)\n AND (NEW.status NOT IN ('archived','quarantined','pruned') OR NEW.rule_id<>OLD.rule_id\n OR NEW.domain<>OLD.domain OR NEW.regime_signature<>OLD.regime_signature\n OR NEW.action_rule<>OLD.action_rule OR NEW.condition_pattern<>OLD.condition_pattern))\n OR (NEW.status='archived' AND NOT EXISTS(SELECT 1 FROM memory_archive_v32 a WHERE a.rule_id=OLD.rule_id))\nBEGIN SELECT RAISE(ABORT,'archive lifecycle violation'); END;\nCREATE TRIGGER IF NOT EXISTS memory_archive_delete_guard_v32 BEFORE DELETE ON rules\nWHEN EXISTS(SELECT 1 FROM memory_archive_v32 a WHERE a.rule_id=OLD.rule_id)\nBEGIN SELECT RAISE(ABORT,'archived evidence must be preserved'); END;\nCREATE TRIGGER IF NOT EXISTS memory_capacity_insert_v32 BEFORE INSERT ON rules\nWHEN NEW.status IN ('active','candidate','downgraded') AND EXISTS(\n SELECT 1 FROM memory_policies_v32 p WHERE p.domain=NEW.domain AND p.regime_signature=NEW.regime_signature\n AND (SELECT count(*) FROM rules r WHERE r.domain=NEW.domain AND r.regime_signature=NEW.regime_signature\n AND r.status IN ('active','candidate','downgraded') AND r.rule_id<>NEW.rule_id)>=p.max_operational_rules)\n AND NOT EXISTS(SELECT 1 FROM rules r WHERE r.rule_id=NEW.rule_id AND r.domain=NEW.domain AND r.regime_signature=NEW.regime_signature AND r.status IN ('active','candidate','downgraded'))\nBEGIN SELECT RAISE(ABORT,'operational memory capacity exhausted'); END;\nCREATE TRIGGER IF NOT EXISTS memory_capacity_update_v32 BEFORE UPDATE ON rules\nWHEN NEW.status IN ('active','candidate','downgraded') AND (OLD.status NOT IN ('active','candidate','downgraded') OR OLD.domain<>NEW.domain OR OLD.regime_signature<>NEW.regime_signature)\n AND EXISTS(SELECT 1 FROM memory_policies_v32 p WHERE p.domain=NEW.domain AND p.regime_signature=NEW.regime_signature\n AND (SELECT count(*) FROM rules r WHERE r.domain=NEW.domain AND r.regime_signature=NEW.regime_signature AND r.status IN ('active','candidate','downgraded') AND r.rule_id<>OLD.rule_id)>=p.max_operational_rules)\nBEGIN SELECT RAISE(ABORT,'operational memory capacity exhausted'); END;\n"
 
+REACTIVATION_SCHEMA_V32 = """
+CREATE TABLE IF NOT EXISTS memory_reactivation_v32 (
+    rule_id TEXT NOT NULL, archived_at TEXT NOT NULL,
+    reactivated_at TEXT NOT NULL, archive_json TEXT NOT NULL,
+    validation_json TEXT NOT NULL, PRIMARY KEY(rule_id, archived_at)
+);
+CREATE TRIGGER IF NOT EXISTS memory_archive_release_guard_v32
+BEFORE DELETE ON memory_archive_v32
+WHEN NOT EXISTS(SELECT 1 FROM memory_reactivation_v32 h
+ WHERE h.rule_id=OLD.rule_id AND h.archived_at=OLD.archived_at)
+BEGIN SELECT RAISE(ABORT,'archive release requires reactivation history'); END;
+"""
+
 class DeltaCoreDB:
     """Thread-safe SQLite wrapper enforcing PII scrubbing on every write path."""
 
@@ -264,6 +277,7 @@ class DeltaCoreDB:
                 "ON rules (domain, regime_signature, status)"
             )
             conn.executescript(ARCHIVE_SCHEMA_V32)
+            conn.executescript(REACTIVATION_SCHEMA_V32)
 
     @staticmethod
     def _archive_scope_digest(conn, domain, regime_signature):
@@ -326,6 +340,88 @@ class DeltaCoreDB:
             conn.execute('INSERT INTO memory_archive_v32 VALUES(?,?,?,?)',(rule_id,now,json.dumps(dict(row),sort_keys=True),self.scrub_and_dump(proof)))
             conn.execute("UPDATE rules SET status='archived',updated_at=? WHERE rule_id=?",(now,rule_id))
             self._memory_audit(conn,'memory_rule_archived',proof)
+            return True
+
+    def reactivate_rule(self, rule_id: str, *, expected_digest: str,
+                        env_id: str, source_run_id: str, validation_run_id: str,
+                        retention_score: float, ood_pass_rate_delta: float) -> bool:
+        """Explicit reactivation; fresh stored holdout, external retention attestation.
+
+        The database and observation writer are trusted boundaries. No tool execution
+        or automatic reactivation is performed here.
+        """
+        for value in (env_id, source_run_id, validation_run_id):
+            if not isinstance(value, str) or not value.strip() or value != value.strip():
+                raise ValueError('Nonempty canonical provenance required')
+        if source_run_id == validation_run_id:
+            return False
+        for value, low, high in ((retention_score,0,1),(ood_pass_rate_delta,-1,1)):
+            if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not low<=value<=high:
+                raise ValueError('Invalid reactivation metric')
+        if retention_score < .90 or ood_pass_rate_delta < -.05:
+            return False
+        def key(value):
+            try:
+                return ('json',json.dumps(json.loads(value),sort_keys=True,separators=(',',':'),allow_nan=False))
+            except (ValueError,TypeError):
+                return ('text',value.strip())
+        with self.connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row=conn.execute('SELECT * FROM rules WHERE rule_id=?',(rule_id,)).fetchone()
+            archive=conn.execute('SELECT * FROM memory_archive_v32 WHERE rule_id=?',(rule_id,)).fetchone()
+            if not row or row['status']!='archived' or not archive:
+                return False
+            domain,regime=row['domain'],row['regime_signature']
+            if self._archive_scope_digest(conn,domain,regime)!=expected_digest:
+                return False
+            policy=conn.execute('SELECT max_operational_rules FROM memory_policies_v32 WHERE domain=? AND regime_signature=?',(domain,regime)).fetchone()
+            count=conn.execute("SELECT count(*) FROM rules WHERE domain=? AND regime_signature=? AND status IN ('active','candidate','downgraded')",(domain,regime)).fetchone()[0]
+            if not policy or count>=policy[0] or env_id==row['source_session_id']:
+                return False
+            try:
+                archived_at=datetime.fromisoformat(archive['archived_at'])
+                cutoff=max(archived_at,datetime.fromisoformat(row['updated_at']))
+                if cutoff.tzinfo is None:
+                    return False
+                matched=[]
+                for tx in conn.execute('SELECT id,env_id,state_json,action,next_state_json,created_at FROM state_transitions ORDER BY id'):
+                    if key(tx['action'])!=key(row['action_rule']):
+                        continue
+                    state=json.loads(tx['state_json'])
+                    if not isinstance(state,dict):
+                        continue
+                    limits=state.get('technical_limits')
+                    if compute_regime_signature(limits if isinstance(limits,list) else None)!=regime:
+                        continue
+                    stamp=datetime.fromisoformat(tx['created_at'])
+                    source=state.get('source_run_id')
+                    if stamp<=cutoff:
+                        if tx['env_id']==env_id or source==source_run_id:
+                            return False
+                        continue
+                    if tx['env_id']!=env_id or source!=source_run_id:
+                        continue
+                    if stamp>datetime.now(UTC) or state.get('evidence_role')!='holdout':
+                        return False
+                    outcome=json.loads(tx['next_state_json'])
+                    if not isinstance(outcome,dict) or outcome.get('ok') is not True or outcome.get('failed') is True or outcome.get('invariant_ok') is False or outcome.get('violations'):
+                        return False
+                    matched.append(f'reactivation_ok:id:{tx["id"]}')
+                if len(matched)<3:
+                    return False
+                evidence=json.loads(row['evidence_ids_json'])
+                if not isinstance(evidence,list):
+                    return False
+            except (ValueError,TypeError,OverflowError):
+                return False
+            now=utc_now_iso()
+            proof={'rule_id':rule_id,'scope_digest':expected_digest,'env_id':env_id,'source_run_id':source_run_id,'validation_run_id':validation_run_id,'evidence_ids':matched,'retention_score':retention_score,'ood_pass_rate_delta':ood_pass_rate_delta,'trusted_external_attestation':True}
+            conn.execute('INSERT INTO memory_reactivation_v32 VALUES(?,?,?,?,?)',(rule_id,archive['archived_at'],now,json.dumps(dict(archive),sort_keys=True),self.scrub_and_dump(proof)))
+            conn.execute('DELETE FROM memory_archive_v32 WHERE rule_id=?',(rule_id,))
+            changed=conn.execute("UPDATE rules SET status='active',evidence_ids_json=?,rollback_snapshot_json=NULL,quarantine_reason=NULL,updated_at=? WHERE rule_id=? AND status='archived'",(self.scrub_and_dump(list(dict.fromkeys(evidence+matched))),now,rule_id))
+            if changed.rowcount!=1:
+                raise RuntimeError('Reactivation state changed')
+            self._memory_audit(conn,'memory_rule_reactivated',proof)
             return True
 
     def scrub_and_dump(self, data: Any) -> str:
