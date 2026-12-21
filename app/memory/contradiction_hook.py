@@ -723,6 +723,16 @@ class PostToolContradictionHook:
             )
         )
 
+        # Explicit IDs must not be lost to the normal prompt retrieval limit.
+        structured = result.get("contradiction")
+        if isinstance(structured, dict) and isinstance(structured.get("rule_id"), str) and any((structured.get("confirmed") is True, structured.get("violated") is True, structured.get("invariant_ok") is False)):
+            explicit_rule_ids.add(structured["rule_id"].strip())
+        seen = {r["rule_id"] for r in unique_rules}
+        for rid in sorted(explicit_rule_ids - seen):
+            row = self.graph.get_rule(rid)
+            if row and row["domain"] in {domain, "global"} and row["regime_signature"] in {target_regime, "global"} and row["status"] in {"active", "archived", "downgraded", "candidate"}:
+                unique_rules.append(row)
+
         failure_detected = bool(
             failed
             or not invariant_ok

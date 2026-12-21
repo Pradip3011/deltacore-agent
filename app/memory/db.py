@@ -191,6 +191,8 @@ def resolve_sqlite_path(database_url: str) -> str:
     raise ValueError(f"Unsupported SQLite database_url: {database_url!r}")
 
 
+ARCHIVE_SCHEMA_V32 = "\nCREATE TABLE IF NOT EXISTS memory_archive_v32 (\n rule_id TEXT PRIMARY KEY, archived_at TEXT NOT NULL, snapshot_json TEXT NOT NULL,\n validation_json TEXT NOT NULL\n);\nCREATE TRIGGER IF NOT EXISTS memory_archive_insert_guard_v32 BEFORE INSERT ON rules\nWHEN NEW.status='archived' OR EXISTS(SELECT 1 FROM memory_archive_v32 a WHERE a.rule_id=NEW.rule_id)\nBEGIN SELECT RAISE(ABORT,'archived identity cannot be inserted'); END;\nCREATE TRIGGER IF NOT EXISTS memory_archive_update_guard_v32 BEFORE UPDATE ON rules\nWHEN (EXISTS(SELECT 1 FROM memory_archive_v32 a WHERE a.rule_id=OLD.rule_id)\n AND (NEW.status NOT IN ('archived','quarantined','pruned') OR NEW.rule_id<>OLD.rule_id\n OR NEW.domain<>OLD.domain OR NEW.regime_signature<>OLD.regime_signature\n OR NEW.action_rule<>OLD.action_rule OR NEW.condition_pattern<>OLD.condition_pattern))\n OR (NEW.status='archived' AND NOT EXISTS(SELECT 1 FROM memory_archive_v32 a WHERE a.rule_id=OLD.rule_id))\nBEGIN SELECT RAISE(ABORT,'archive lifecycle violation'); END;\nCREATE TRIGGER IF NOT EXISTS memory_archive_delete_guard_v32 BEFORE DELETE ON rules\nWHEN EXISTS(SELECT 1 FROM memory_archive_v32 a WHERE a.rule_id=OLD.rule_id)\nBEGIN SELECT RAISE(ABORT,'archived evidence must be preserved'); END;\nCREATE TRIGGER IF NOT EXISTS memory_capacity_insert_v32 BEFORE INSERT ON rules\nWHEN NEW.status IN ('active','candidate','downgraded') AND EXISTS(\n SELECT 1 FROM memory_policies_v32 p WHERE p.domain=NEW.domain AND p.regime_signature=NEW.regime_signature\n AND (SELECT count(*) FROM rules r WHERE r.domain=NEW.domain AND r.regime_signature=NEW.regime_signature\n AND r.status IN ('active','candidate','downgraded') AND r.rule_id<>NEW.rule_id)>=p.max_operational_rules)\n AND NOT EXISTS(SELECT 1 FROM rules r WHERE r.rule_id=NEW.rule_id AND r.domain=NEW.domain AND r.regime_signature=NEW.regime_signature AND r.status IN ('active','candidate','downgraded'))\nBEGIN SELECT RAISE(ABORT,'operational memory capacity exhausted'); END;\nCREATE TRIGGER IF NOT EXISTS memory_capacity_update_v32 BEFORE UPDATE ON rules\nWHEN NEW.status IN ('active','candidate','downgraded') AND (OLD.status NOT IN ('active','candidate','downgraded') OR OLD.domain<>NEW.domain OR OLD.regime_signature<>NEW.regime_signature)\n AND EXISTS(SELECT 1 FROM memory_policies_v32 p WHERE p.domain=NEW.domain AND p.regime_signature=NEW.regime_signature\n AND (SELECT count(*) FROM rules r WHERE r.domain=NEW.domain AND r.regime_signature=NEW.regime_signature AND r.status IN ('active','candidate','downgraded') AND r.rule_id<>OLD.rule_id)>=p.max_operational_rules)\nBEGIN SELECT RAISE(ABORT,'operational memory capacity exhausted'); END;\n"
+
 class DeltaCoreDB:
     """Thread-safe SQLite wrapper enforcing PII scrubbing on every write path."""
 
@@ -261,6 +263,70 @@ class DeltaCoreDB:
                 "CREATE INDEX IF NOT EXISTS idx_rules_domain_regime_status "
                 "ON rules (domain, regime_signature, status)"
             )
+            conn.executescript(ARCHIVE_SCHEMA_V32)
+
+    @staticmethod
+    def _archive_scope_digest(conn, domain, regime_signature):
+        rows = [dict(r) for r in conn.execute('''SELECT r.*, m.protected, m.usage_count, m.last_used_at
+            FROM rules r LEFT JOIN memory_rule_metadata_v32 m ON r.rule_id=m.rule_id
+            WHERE r.domain=? AND r.regime_signature=? ORDER BY r.rule_id''', (domain, regime_signature))]
+        policy = conn.execute('SELECT * FROM memory_policies_v32 WHERE domain=? AND regime_signature=?', (domain, regime_signature)).fetchone()
+        return hashlib.sha256(json.dumps([rows, dict(policy) if policy else None], sort_keys=True).encode()).hexdigest()
+
+    def archive_scope_digest(self, *, domain: str, regime_signature: str) -> str:
+        """Fingerprint the rule/metadata/policy state used by an external evaluator."""
+        with self.connection() as conn:
+            conn.execute('BEGIN')
+            return self._archive_scope_digest(conn, domain, regime_signature)
+
+    def archive_rule(self, rule_id: str, *, expected_digest: str,
+                     validation_run_id: str, evidence_ids: list[str],
+                     retention_score: float, ood_pass_rate_delta: float) -> bool:
+        """Explicit trusted evaluator boundary; does not execute or authenticate tests.
+
+        No automatic archival. Caller must evaluate removal of this exact rule
+        against independent baseline/holdout workloads before submitting results.
+        """
+        from datetime import timedelta
+        if not isinstance(validation_run_id, str) or not validation_run_id.strip() or not evidence_ids or any(not isinstance(e,str) or not e.strip() for e in evidence_ids):
+            raise ValueError('Removal validation provenance required')
+        for value, low, high in ((retention_score,0,1),(ood_pass_rate_delta,-1,1)):
+            if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not low<=value<=high:
+                raise ValueError('Invalid removal metric')
+        if retention_score < .90 or ood_pass_rate_delta < -.05:
+            return False
+        with self.connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row=conn.execute('SELECT * FROM rules WHERE rule_id=?',(rule_id,)).fetchone()
+            if row is None or row['status']!='active':
+                return False
+            domain,regime=row['domain'],row['regime_signature']
+            if self._archive_scope_digest(conn,domain,regime)!=expected_digest:
+                return False
+            meta=conn.execute('SELECT * FROM memory_rule_metadata_v32 WHERE rule_id=?',(rule_id,)).fetchone()
+            if not meta or meta['protected'] or meta['usage_count']<1:
+                return False
+            try:
+                dates=[datetime.fromisoformat(v) for v in (row['created_at'],row['updated_at'],meta['last_used_at'])]
+                if any(d.tzinfo is None for d in dates) or max(dates)>datetime.now(UTC)-timedelta(days=30):
+                    return False
+            except (TypeError,ValueError,OverflowError):
+                return False
+            policy=conn.execute('SELECT max_operational_rules FROM memory_policies_v32 WHERE domain=? AND regime_signature=?',(domain,regime)).fetchone()
+            if not policy:
+                return False
+            active=conn.execute("SELECT count(*) FROM rules WHERE domain=? AND regime_signature=? AND status='active'",(domain,regime)).fetchone()[0]
+            operational=conn.execute("SELECT count(*) FROM rules WHERE domain=? AND regime_signature=? AND status IN ('active','candidate','downgraded')",(domain,regime)).fetchone()[0]
+            deferred_table=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_deferred_v32'").fetchone()
+            deferred=conn.execute('SELECT count(*) FROM memory_deferred_v32 WHERE domain=? AND regime=?',(domain,regime)).fetchone()[0] if deferred_table else 0
+            if active<=1 or operational+deferred<=policy[0]:
+                return False
+            now=utc_now_iso()
+            proof={'rule_id':rule_id,'scope_digest':expected_digest,'validation_run_id':validation_run_id,'evidence_ids':evidence_ids,'retention_score':retention_score,'ood_pass_rate_delta':ood_pass_rate_delta,'trusted_external_attestation':True}
+            conn.execute('INSERT INTO memory_archive_v32 VALUES(?,?,?,?)',(rule_id,now,json.dumps(dict(row),sort_keys=True),self.scrub_and_dump(proof)))
+            conn.execute("UPDATE rules SET status='archived',updated_at=? WHERE rule_id=?",(now,rule_id))
+            self._memory_audit(conn,'memory_rule_archived',proof)
+            return True
 
     def scrub_and_dump(self, data: Any) -> str:
         scrubbed = self.scrubber.scrub_value(data).value
@@ -373,6 +439,8 @@ class DeltaCoreDB:
                 "SELECT * FROM rules WHERE rule_id = ?",
                 (rule_id,),
             ).fetchone()
+            if existing is not None and conn.execute("SELECT 1 FROM memory_archive_v32 WHERE rule_id=?", (rule_id,)).fetchone():
+                raise ValueError("Archived identity cannot be upserted; use explicit safety quarantine")
             if existing is not None and preserve_lifecycle:
                 identity = (self.scrub_text(domain), self.scrub_text(condition_pattern),
                             self.scrub_text(action_rule), self.scrub_text(regime_signature or "global"))
@@ -498,6 +566,8 @@ class DeltaCoreDB:
                 "SELECT * FROM rules WHERE rule_id = ?",
                 (rule_id,),
             ).fetchone()
+            if conn.execute("SELECT 1 FROM memory_archive_v32 WHERE rule_id=?", (rule_id,)).fetchone():
+                return False
             if row is None or not row["rollback_snapshot_json"]:
                 return False
             snap = _safe_json_loads(row["rollback_snapshot_json"], None)
@@ -635,7 +705,7 @@ class DeltaCoreDB:
             )
             self._memory_audit(conn, "memory_policy_configured", {
                 "domain": domain, "regime_signature": regime_signature,
-                "max_operational_rules": max_operational_rules, "enforced": False})
+                "max_operational_rules": max_operational_rules, "enforced": True})
             return True
 
     def get_memory_policy(self, *, domain: str, regime_signature: str) -> dict[str, Any] | None:

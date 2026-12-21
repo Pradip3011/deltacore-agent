@@ -170,7 +170,8 @@ class RuleRevisor:
                 new_conf = round(min(1.0, prev_conf + self.success_boost), 4)
                 if prev_status == "pruned":
                     new_status = "pruned"
-                elif prev_status == "downgraded" and new_conf >= self.downgrade_threshold:
+                elif (prev_status == "downgraded" and new_conf >= self.downgrade_threshold
+                      and not conn.execute("SELECT 1 FROM memory_policies_v32 WHERE domain=? AND regime_signature=?", (row["domain"], regime_sig)).fetchone()):
                     new_status = "active"
                 else:
                     new_status = prev_status
@@ -351,7 +352,9 @@ class RuleRevisor:
 
             if (target_regime_signature or "global") != row["regime_signature"]:
                 raise ValueError("Cannot change a rule's regime through promotion; create a target candidate.")
-            if row["status"] in {"pruned", "quarantined"}:
+            if row["status"] in {"pruned", "quarantined", "archived"}:
+                return _unchanged(row)
+            if passed and row["status"] != "active" and conn.execute("SELECT 1 FROM memory_policies_v32 WHERE domain=? AND regime_signature=?", (row["domain"], row["regime_signature"])).fetchone():
                 return _unchanged(row)
             if passed and row["status"] == "active":
                 return _unchanged(row)
