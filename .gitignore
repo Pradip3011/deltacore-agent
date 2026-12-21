@@ -55,3 +55,8 @@ workspace/restart-v32-*/
 workspace/crash-v32-*/
 # V3.2 resilience benchmark workspaces
 workspace/resilience-v32-*/
+
+# Generated world model benchmark workspaces
+workspace/adaptive-generalization-v32-*/
+workspace/adaptive-generalization-v33-*/
+workspace/live-world-v32-*/
