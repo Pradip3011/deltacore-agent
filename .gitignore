@@ -47,3 +47,6 @@ workspace/restart_recovery_snapshot.json
 # Python cache
 __pycache__/
 *.pyc
+
+# DeltaCore V3.2 recovery artifacts
+workspace/restart-v32-*/
