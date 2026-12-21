@@ -1,0 +1,136 @@
+{
+  "status": "FAIL",
+  "autonomous_action_selection_tested": false,
+  "seeded_model": true,
+  "holdout_repositories": [
+    "psf/requests",
+    "pallets/flask"
+  ],
+  "training_repository": "octocat/Hello-World",
+  "automatic_controller_restart_tested": false,
+  "steps": [
+    {
+      "action": "FETCH",
+      "predicted_state": {
+        "page": 1,
+        "last_page": 3,
+        "per_page": 1,
+        "has_next": true
+      },
+      "actual_state": {
+        "page": 1,
+        "last_page": 3,
+        "per_page": 1,
+        "has_next": true
+      },
+      "prediction_matched": true,
+      "patched": false,
+      "patch_attempts": 0,
+      "mdl_refactored": false,
+      "model_version": 1,
+      "model_path": "H:\\deltacore-agent\\workspace\\real-world-v33-b-f7cpvsdz\\models\\world_model_v1.py",
+      "transition_count": 1,
+      "goal_reached": false,
+      "diagnostics": {
+        "verified_transitions": 1,
+        "full_history_replayed": false
+      }
+    },
+    {
+      "action": "FETCH",
+      "predicted_state": {
+        "page": 3,
+        "last_page": 3,
+        "per_page": 1,
+        "has_next": true
+      },
+      "actual_state": {
+        "page": 3,
+        "last_page": 3,
+        "per_page": 1,
+        "has_next": true
+      },
+      "prediction_matched": true,
+      "patched": false,
+      "patch_attempts": 0,
+      "mdl_refactored": false,
+      "model_version": 1,
+      "model_path": "H:\\deltacore-agent\\workspace\\real-world-v33-b-f7cpvsdz\\models\\world_model_v1.py",
+      "transition_count": 2,
+      "goal_reached": false,
+      "diagnostics": {
+        "verified_transitions": 1,
+        "full_history_replayed": false
+      }
+    },
+    {
+      "action": "FETCH",
+      "predicted_state": {
+        "page": 1,
+        "last_page": 2,
+        "per_page": 2,
+        "has_next": true
+      },
+      "actual_state": {
+        "page": 1,
+        "last_page": 2,
+        "per_page": 2,
+        "has_next": true
+      },
+      "prediction_matched": true,
+      "patched": false,
+      "patch_attempts": 0,
+      "mdl_refactored": false,
+      "model_version": 1,
+      "model_path": "H:\\deltacore-agent\\workspace\\real-world-v33-b-f7cpvsdz\\models\\world_model_v1.py",
+      "transition_count": 3,
+      "goal_reached": false,
+      "diagnostics": {
+        "verified_transitions": 1,
+        "full_history_replayed": false
+      }
+    }
+  ],
+  "training_plan": [
+    {
+      "per_page": 1,
+      "pages": "first,last"
+    },
+    {
+      "per_page": 2,
+      "pages": "first,last"
+    }
+  ],
+  "patch_failures": [
+    {
+      "per_page": 2,
+      "page": 2,
+      "error": "No verified symbolic correction; LLM fallback disabled; diagnostics={'symbolic_enabled': True, 'symbolic_candidates_tested': 10, 'symbolic_search_reason': 'search_exhausted', 'symbolic_elapsed_sec': 2.5939999999991414, 'symbolic_audit_path': 'H:\\\\deltacore-agent\\\\workspace\\\\real-world-v33-b-f7cpvsdz\\\\models\\\\symbolic_hypotheses_dbc49496ca094a458147bad6a7d8cd05.jsonl'}"
+    }
+  ],
+  "learned_sha256": "611bff82e1293e9a7981dfafbd4f291725393a3a2d7604b32a84abfbdc430cca",
+  "baseline_correct": 6,
+  "learned_correct": 6,
+  "holdout_total": 8,
+  "history_correct": 3,
+  "history_total": 4,
+  "fresh_process_replay": {
+    "correct": 6,
+    "total": 8
+  },
+  "checks": {
+    "no_patch_failure": false,
+    "improvement": false,
+    "holdout_exact": false,
+    "history_exact": false,
+    "symbolic_commit": false,
+    "zero_provider_calls": true,
+    "fresh_process_exact": false,
+    "core_unchanged": true,
+    "training_store_isolated": true
+  },
+  "baseline_discriminating_training": true,
+  "http_requests_attempted": 20,
+  "provider_calls": 0,
+  "core_unchanged": true
+}
