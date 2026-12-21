@@ -50,3 +50,6 @@ __pycache__/
 
 # DeltaCore V3.2 recovery artifacts
 workspace/restart-v32-*/
+
+# V3.2 crash recovery artifacts
+workspace/crash-v32-*/
