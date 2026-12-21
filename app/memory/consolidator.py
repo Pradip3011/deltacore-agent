@@ -24,6 +24,7 @@ class ConsolidationResult:
     unknown_transitions: int = 0
     checkpoint: int = 0
     scanned_transitions: int = 0
+    deferred_rule_ids: list[str] = field(default_factory=list)
 
 
 def _outcome(value: Any) -> str:
@@ -87,6 +88,7 @@ class TraceConsolidator:
         created, preserved, quarantined, promoted = [], [], [], []
         matched = unknown = skipped = scanned = 0
         gate_candidates = []
+        deferred = []
         with self.db.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("""
@@ -101,6 +103,15 @@ class TraceConsolidator:
                 CREATE INDEX IF NOT EXISTS idx_consolidation_evidence_group_v3
                 ON consolidation_evidence_v3(domain, regime, action, outcome)
             """)
+            conn.execute("""CREATE TABLE IF NOT EXISTS memory_deferred_v32 (
+                rule_id TEXT PRIMARY KEY, domain TEXT NOT NULL, regime TEXT NOT NULL,
+                action TEXT NOT NULL, env_id TEXT NOT NULL, condition_pattern TEXT NOT NULL,
+                evidence_prefix TEXT NOT NULL, created_at TEXT NOT NULL)""")
+            # Legacy activation remains available only for domains without a policy.
+            if (gated or status == "active") and conn.execute(
+                "SELECT 1 FROM memory_policies_v32 WHERE domain=? LIMIT 1",
+                (self.db.scrub_text(domain),)).fetchone():
+                raise ValueError("Managed memory requires independent holdout promotion")
             row = conn.execute(
                 "SELECT last_transition_id FROM consolidation_checkpoints "
                 "WHERE env_id=? AND domain=? AND regime_signature=?",
@@ -134,7 +145,16 @@ class TraceConsolidator:
                     )
                     affected.add((regime, action))
 
-            for regime, action in sorted(affected):
+            pending = conn.execute(
+                "SELECT * FROM memory_deferred_v32 WHERE domain=? AND env_id=? "
+                "AND (? IS NULL OR regime=?) ORDER BY created_at,rule_id",
+                (domain, env_id, regime_signature, regime_signature)).fetchall()
+            pending_by_group = {(r["regime"], r["action"]): r for r in pending}
+            groups = list(pending_by_group) + sorted(affected - set(pending_by_group))
+            for regime, action in groups:
+                queued = pending_by_group.get((regime, action))
+                group_condition = queued["condition_pattern"] if queued else condition_pattern
+                group_prefix = queued["evidence_prefix"] if queued else evidence_prefix
                 evidence = conn.execute(
                     "SELECT transition_id,outcome FROM consolidation_evidence_v3 "
                     "WHERE domain=? AND regime=? AND action=? ORDER BY transition_id",
@@ -148,19 +168,33 @@ class TraceConsolidator:
                 ).encode("utf-8")).hexdigest()[:12]
                 rid = f"auto-{domain}-{digest}"
                 old = conn.execute("SELECT * FROM rules WHERE rule_id=?", (rid,)).fetchone()
-                ids = [f"{evidence_prefix}:id:{e['transition_id']}" for e in evidence]
+                ids = [f"{group_prefix}:id:{e['transition_id']}" for e in evidence]
                 if old is None:
                     if successes < self.min_support:
                         skipped += 1
                         continue
                     initial = "quarantined" if failures else ("candidate" if gated else status)
+                    policy = conn.execute(
+                        "SELECT max_operational_rules FROM memory_policies_v32 WHERE domain=? AND regime_signature=?",
+                        (self.db.scrub_text(domain), regime)).fetchone()
+                    if initial != "quarantined" and policy is not None:
+                        count = conn.execute(
+                            "SELECT COUNT(*) FROM rules WHERE domain=? AND regime_signature=? "
+                            "AND status IN ('active','candidate','downgraded')",
+                            (self.db.scrub_text(domain), regime)).fetchone()[0]
+                        if count >= policy[0]:
+                            conn.execute("INSERT OR IGNORE INTO memory_deferred_v32 VALUES(?,?,?,?,?,?,?,?)",
+                                (rid, domain, regime, action, env_id, self.db.scrub_text(group_condition),
+                                 group_prefix, utc_now_iso()))
+                            deferred.append(rid)
+                            continue
                     conn.execute("""
                         INSERT INTO rules(rule_id,domain,condition_pattern,action_rule,
                             confidence,status,source_session_id,regime_signature,
                             quarantine_reason,evidence_ids_json,created_at,updated_at)
                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                     """, (rid, self.db.scrub_text(domain),
-                          self.db.scrub_text(condition_pattern), self.db.scrub_text(action),
+                          self.db.scrub_text(group_condition), self.db.scrub_text(action),
                           self.default_confidence, initial, env_id, regime,
                           "conflicting_transition_outcomes_in_replay_bucket" if failures else None,
                           self.db.scrub_and_dump(ids), utc_now_iso(), utc_now_iso()))
@@ -192,12 +226,15 @@ class TraceConsolidator:
                                          (merged, utc_now_iso(), rid))
                         preserved.append(rid)
 
+                # A materialized rule (including quarantine) resolves its pending admission.
+                conn.execute("DELETE FROM memory_deferred_v32 WHERE rule_id=?", (rid,))
+
             if cursor > start:
                 self.db.advance_consolidation_checkpoint(
                     env_id=env_id, domain=domain, regime_signature=scope,
                     expected_id=start, last_transition_id=cursor, conn=conn,
                 )
-            if scanned:
+            if scanned or created or quarantined or promoted:
                 conn.execute(
                     "INSERT INTO audit_logs(event_type,run_id,session_id,payload_json,created_at) "
                     "VALUES(?,?,?,?,?)",
@@ -208,7 +245,7 @@ class TraceConsolidator:
                          "quarantined_rule_ids": quarantined, "skipped_groups": skipped,
                          "total_transitions": matched, "scanned_transitions": scanned,
                          "unknown_transitions": unknown, "checkpoint": cursor,
-                         "preserved_rule_ids": preserved,
+                         "preserved_rule_ids": preserved, "deferred_rule_ids": deferred,
                      }), utc_now_iso()),
                 )
             if gated:
@@ -245,4 +282,5 @@ class TraceConsolidator:
             quarantined_rule_ids=_dedupe(quarantined), consolidation_id=consolidation_id,
             created_candidate_ids=created, preserved_rule_ids=preserved,
             unknown_transitions=unknown, checkpoint=cursor, scanned_transitions=scanned,
+            deferred_rule_ids=deferred,
         )

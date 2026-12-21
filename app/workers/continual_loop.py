@@ -4,7 +4,7 @@
 DeltaCore Agent - Autonomous Continual Learning Worker
 
 File    : app/workers/continual_loop.py
-Version : 3.0
+Version : 3.2 Phase 3.4
 
 Responsibilities
 ----------------
@@ -43,6 +43,7 @@ from app.memory.contradiction_hook import (
     PostToolContradictionHook,
 )
 from app.memory.db import DeltaCoreDB
+from app.memory.memory_governor import MemoryGovernor, MemoryPlan
 from app.memory.state_graph import SymbolicStateGraph
 
 
@@ -94,6 +95,9 @@ class CycleSummary:
     quarantined_by_consolidation: list[str] = field(default_factory=list)
     consolidation_checkpoint: int = 0
     scanned_transitions: int = 0
+    deferred_rule_ids: list[str] = field(default_factory=list)
+    memory_plan: MemoryPlan | None = None
+    memory_assessment_error: str | None = None
 
 
 # ==========================================================
@@ -231,6 +235,7 @@ class AutonomousLearningWorker:
             )
 
         self.db = db
+        self.memory_governor = MemoryGovernor(db)
 
         self.graph = SymbolicStateGraph(db)
 
@@ -647,6 +652,24 @@ class AutonomousLearningWorker:
             elif not candidates_available:
                 gate_reason = "NO_CANDIDATES"
 
+        # Read-only maintenance assessment after learning. A plan is not
+        # authorization to archive. Never reuse promotion retention metrics.
+        memory_plan = None
+        memory_error = None
+        stage_started = time.perf_counter()
+        try:
+            if self.db.get_memory_policy(domain=domain, regime_signature=regime_signature) is not None:
+                memory_plan = self.memory_governor.plan(
+                    domain=domain, regime_signature=regime_signature,
+                    incoming=len(set(cons.deferred_rule_ids)),
+                )
+        except Exception as exc:
+            # Learning transactions may already be committed; report the
+            # assessment failure rather than implying they were rolled back.
+            memory_error = type(exc).__name__
+            logger.exception("Memory assessment failed")
+        timings["memory_assessment"] = _elapsed_ms(stage_started)
+
         summary = CycleSummary(
             domain=domain,
             env_id=env_id,
@@ -663,6 +686,9 @@ class AutonomousLearningWorker:
             quarantined_by_consolidation=cons.quarantined_rule_ids,
             consolidation_checkpoint=cons.checkpoint,
             scanned_transitions=cons.scanned_transitions,
+            deferred_rule_ids=list(cons.deferred_rule_ids),
+            memory_plan=memory_plan,
+            memory_assessment_error=memory_error,
             hard_contradiction=False,
             promotion_attempts=attempts,
             rejected_promotions=rejected,
@@ -685,6 +711,9 @@ class AutonomousLearningWorker:
         summary: CycleSummary,
     ) -> None:
 
+        if summary.memory_plan is not None:
+            logger.info("Memory assessment | plan=%s | deferred=%d",
+                        summary.memory_plan, len(summary.deferred_rule_ids))
         logger.info(
             "Learning cycle | domain=%s | env=%s | "
             "regime=%s | run=%s | quarantined=%d | "

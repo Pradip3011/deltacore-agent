@@ -48,6 +48,27 @@ CREATE TABLE IF NOT EXISTS consolidation_checkpoints (
     PRIMARY KEY (env_id, domain, regime_signature)
 );
 
+-- Operational-memory metadata is deliberately separate from rule lifecycle.
+CREATE TABLE IF NOT EXISTS memory_policies_v32 (
+    domain TEXT NOT NULL,
+    regime_signature TEXT NOT NULL,
+    max_operational_rules INTEGER NOT NULL CHECK(max_operational_rules >= 0),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(domain, regime_signature)
+);
+CREATE TABLE IF NOT EXISTS memory_rule_metadata_v32 (
+    rule_id TEXT PRIMARY KEY REFERENCES rules(rule_id),
+    protected INTEGER NOT NULL DEFAULT 0 CHECK(protected IN (0,1)),
+    usage_count INTEGER NOT NULL DEFAULT 0 CHECK(usage_count >= 0),
+    last_used_at TEXT
+);
+CREATE TABLE IF NOT EXISTS memory_usage_events_v32 (
+    rule_id TEXT NOT NULL REFERENCES rules(rule_id),
+    event_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(rule_id, event_id)
+);
+
 CREATE TABLE IF NOT EXISTS hypotheses (
     hypothesis_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
@@ -582,6 +603,104 @@ class DeltaCoreDB:
             (*key, last_transition_id, utc_now_iso()),
         )
 
+    def _memory_audit(self, conn: sqlite3.Connection, event: str,
+                      payload: dict[str, Any]) -> None:
+        conn.execute(
+            "INSERT INTO audit_logs(event_type,payload_json,created_at) VALUES(?,?,?)",
+            (event, self.scrub_and_dump(payload), utc_now_iso()),
+        )
+
+    def set_memory_policy(self, *, domain: str, regime_signature: str,
+                          max_operational_rules: int) -> bool:
+        """Store a proposed budget. Enforcement is a later integration stage."""
+        if type(max_operational_rules) is not int or max_operational_rules < 0:
+            raise ValueError("Budget must be a nonnegative integer")
+        domain = self.scrub_text(domain.strip())
+        regime_signature = self.scrub_text(regime_signature.strip())
+        if not domain or not regime_signature:
+            raise ValueError("Domain and regime are required")
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute(
+                "SELECT max_operational_rules FROM memory_policies_v32 WHERE domain=? AND regime_signature=?",
+                (domain, regime_signature),
+            ).fetchone()
+            if old is not None and old[0] == max_operational_rules:
+                return False
+            conn.execute(
+                "INSERT INTO memory_policies_v32 VALUES(?,?,?,?) "
+                "ON CONFLICT(domain,regime_signature) DO UPDATE SET "
+                "max_operational_rules=excluded.max_operational_rules,updated_at=excluded.updated_at",
+                (domain, regime_signature, max_operational_rules, utc_now_iso()),
+            )
+            self._memory_audit(conn, "memory_policy_configured", {
+                "domain": domain, "regime_signature": regime_signature,
+                "max_operational_rules": max_operational_rules, "enforced": False})
+            return True
+
+    def get_memory_policy(self, *, domain: str, regime_signature: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM memory_policies_v32 WHERE domain=? AND regime_signature=?",
+                (domain, regime_signature),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def set_rule_protection(self, rule_id: str, *, protected: bool) -> bool:
+        """Record archival protection intent; never overrides safety quarantine."""
+        if type(protected) is not bool:
+            raise ValueError("protected must be boolean")
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM rules WHERE rule_id=?", (rule_id,)).fetchone():
+                raise KeyError(rule_id)
+            old = conn.execute("SELECT protected FROM memory_rule_metadata_v32 WHERE rule_id=?", (rule_id,)).fetchone()
+            if bool(old[0] if old else 0) == protected:
+                return False
+            conn.execute(
+                "INSERT INTO memory_rule_metadata_v32(rule_id,protected) VALUES(?,?) "
+                "ON CONFLICT(rule_id) DO UPDATE SET protected=excluded.protected",
+                (rule_id, int(protected)),
+            )
+            self._memory_audit(conn, "memory_protection_configured", {"rule_id": rule_id, "protected": protected})
+            return True
+
+    def record_rule_usage(self, rule_id: str, *, event_id: str) -> bool:
+        """Record explicit execution usage, not retrieval. Retries are idempotent."""
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise ValueError("event_id is required")
+        # Hash the caller's stable event identity rather than storing raw text.
+        key = hashlib.sha256(event_id.strip().encode("utf-8")).hexdigest()
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status FROM rules WHERE rule_id=?", (rule_id,)).fetchone()
+            if row is None:
+                raise KeyError(rule_id)
+            if conn.execute("SELECT 1 FROM memory_usage_events_v32 WHERE rule_id=? AND event_id=?", (rule_id,key)).fetchone():
+                return False
+            if row[0] != "active":
+                raise ValueError("Usage requires an active rule")
+            now = utc_now_iso()
+            conn.execute("INSERT INTO memory_usage_events_v32 VALUES(?,?,?)", (rule_id,key,now))
+            conn.execute(
+                "INSERT INTO memory_rule_metadata_v32(rule_id,usage_count,last_used_at) VALUES(?,1,?) "
+                "ON CONFLICT(rule_id) DO UPDATE SET usage_count=usage_count+1,last_used_at=excluded.last_used_at",
+                (rule_id,now),
+            )
+            return True
+
+    def get_rule_memory_metadata(self, rule_id: str) -> dict[str, Any]:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT r.rule_id,COALESCE(m.protected,0) AS protected, "
+                "COALESCE(m.usage_count,0) AS usage_count,m.last_used_at "
+                "FROM rules r LEFT JOIN memory_rule_metadata_v32 m ON r.rule_id=m.rule_id WHERE r.rule_id=?",
+                (rule_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(rule_id)
+            return dict(row)
+
     def list_rules_for_regime(
         self,
         domain: str,
@@ -589,7 +708,10 @@ class DeltaCoreDB:
         regime_signature: str = "global",
         include_global_fallback: bool = True,
         statuses: tuple[str, ...] = ("active",),
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("limit must be a positive integer")
         if not statuses:
             return []
         placeholders = ",".join("?" for _ in statuses)
@@ -604,6 +726,9 @@ class DeltaCoreDB:
             f"ORDER BY confidence DESC, updated_at DESC"
         )
         params: list[Any] = [domain, *regimes, *statuses]
+        if limit is not None:
+            query += ", rule_id ASC LIMIT ?"
+            params.append(limit)
         with self.connection() as conn:
             rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
