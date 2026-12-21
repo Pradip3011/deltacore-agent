@@ -1,0 +1,35 @@
+{
+  "status": "PASS",
+  "checks": {
+    "original_report": true,
+    "model_fingerprints": true,
+    "model_versions": true,
+    "history_integrity": true,
+    "session_consistency": true,
+    "http_sequence": true,
+    "http_metadata": true,
+    "http_observation_binding": true,
+    "holdout_isolation": true,
+    "audit_order": true,
+    "audit_observations": true,
+    "audit_commit": true,
+    "audit_learning": true,
+    "budgets_and_provider": true,
+    "fresh_process_history": true,
+    "fresh_process_holdout": true,
+    "semantic_domain_validation": true
+  },
+  "replay": {
+    "history": 5,
+    "holdout": 12,
+    "baseline": 9,
+    "strict_history": true,
+    "domain": true,
+    "invalid_domain_rejected": true
+  },
+  "source": "H:\\deltacore-agent\\workspace\\real-world-v34-_tkkdxjj",
+  "fresh_process_replay_tested": true,
+  "live_http_reverified": false,
+  "raw_response_hashes_recomputed": false,
+  "controller_restart_tested": false
+}

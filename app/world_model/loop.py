@@ -11,7 +11,9 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, Callable, Iterable, Mapping
+from types import MappingProxyType
+from app.world_model.semantic_normalizer import state_in_domain
 
 from app.core.guardrails import GuardrailEngine, LoopDetectedError, compute_state_hash
 from app.envs.base_env import BaseEnvironment
@@ -110,6 +112,7 @@ class PredictionErrorController:
         symbolic_max_candidates: int = 32,
         symbolic_max_seconds: float = 20.0,
         llm_fallback_enabled: bool = True,
+        semantic_domain: Mapping[str, str] | None = None,
     ) -> None:
         if max_patch_retries < 1:
             raise ValueError("max_patch_retries must be at least 1.")
@@ -127,6 +130,9 @@ class PredictionErrorController:
         self.symbolic_max_seconds = float(symbolic_max_seconds)
         self.llm_fallback_enabled = bool(llm_fallback_enabled)
 
+        fields = dict(semantic_domain) if semantic_domain is not None else {}
+        state_in_domain({}, fields)  # validate declared contract
+        self._semantic_domain = MappingProxyType(fields)
         self.env = env
         self.patcher = patcher
         self.guardrails = guardrails
@@ -141,6 +147,18 @@ class PredictionErrorController:
         self.model_version = 1
         self.model_code = initial_model_code
         self.model_path = self._write_version(self.model_version, self.model_code)
+
+    @property
+    def semantic_domain(self) -> Mapping[str, str]:
+        return self._semantic_domain
+
+    def _domain_ok(self, state: dict[str, Any]) -> bool:
+        return not self._semantic_domain or state_in_domain(state, self._semantic_domain)
+
+    def _history_domain_ok(self, history: list[dict[str, Any]]) -> bool:
+        return not self._semantic_domain or all(
+            self._domain_ok(row['state']) and self._domain_ok(row['next_state'])
+            for row in history)
 
     def _write_version(self, version: int, code: str) -> Path:
         safe_version = max(1, int(version))
@@ -195,9 +213,161 @@ class PredictionErrorController:
         self._commit_model(candidate)
         return True
 
+    def run_active_learning(
+        self, *,
+        propose: Callable[[dict[str, Any]], Iterable[Any]],
+        authorize: Callable[[Any], bool],
+        execute: Callable[..., dict[str, Any]],
+        authorize_commit: Callable[[str, list[dict[str, Any]]], bool] | None = None,
+        max_hypotheses: int = 8,
+        max_steps: int = 8,
+        max_cost: float = 8.0,
+        max_seconds: float = 60.0,
+    ) -> dict[str, Any]:
+        """Explicit V3.4 session; legacy step_and_learn remains unchanged.
+
+        Single owner: do not run concurrently with other controller operations.
+        Trusted execute must atomically check permissions and expected live state,
+        honor timeout, and return the actual observation from self.env. No reset.
+        An uncertain execution requires external reconciliation before reuse.
+        A unique survivor is advisory unless explicitly authorized and replayed.
+        The time limit is cooperative and applies to the active learner, not
+        initial synthesis or final authorization/replay.
+        """
+        from app.world_model.expression_synthesis import synthesize_hypothesis_pool
+        from app.world_model.feature_discovery import discover_features
+        from app.world_model.hypothesis_pool import HypothesisPool
+        from app.world_model.experiment_planner import ExperimentPlanner
+        from app.world_model.active_learning import ActiveLearner
+        from dataclasses import asdict
+
+        if getattr(self, '_active_reconciliation_required', False):
+            raise RuntimeError('Previous active execution requires reconciliation')
+        if not all(callable(f) for f in (propose, authorize, execute)):
+            raise ValueError('Trusted adapter callbacks required')
+        if authorize_commit is not None and not callable(authorize_commit):
+            raise ValueError('Invalid commit policy')
+        if type(max_hypotheses) is not int or not 2 <= max_hypotheses <= 16:
+            raise ValueError('Expected 2..16 hypotheses')
+        if type(max_steps) is not int or not 1 <= max_steps <= 32:
+            raise ValueError('Invalid step budget')
+        if type(max_cost) not in (int, float) or not 1e-12 <= max_cost <= 1e12:
+            raise ValueError('Invalid cost budget')
+        if type(max_seconds) not in (int, float) or not 1e-12 <= max_seconds <= 300:
+            raise ValueError('Invalid time budget')
+        history = self.store.get_all_transitions()
+        report = {'reason': 'no_evidence', 'committed': False,
+                  'model_version': self.model_version, 'feature_discovery': {},
+                  'semantic_domain': dict(self._semantic_domain)}
+        audit_path = self.models_dir / f"active_learning_{uuid.uuid4().hex}.jsonl"
+        report['audit_path'] = str(audit_path)
+        def audit(event, **data):
+            with audit_path.open('a', encoding='utf-8') as handle:
+                handle.write(json.dumps({'event': event, **data}, ensure_ascii=False, allow_nan=False) + '\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+        def finish(reason):
+            report.update(reason=reason, model_version=self.model_version)
+            audit('summary', **report)
+            return report
+        if not history:
+            return finish('no_evidence')
+        if len(history) > 256:
+            return finish('history_budget')
+        if not self._history_domain_ok(history) or not self._domain_ok(self.env.get_state()):
+            return finish('domain_violation')
+        original = self.model_code
+        # Advisory diagnostics only: scalar projection conflicts are not proof
+        # that the full observable state is insufficient.
+        keys = sorted(k for k,v in history[0]['next_state'].items()
+                      if type(k) is str and type(v) is bool)[:8]
+        for key in keys:
+            if all(type(r['next_state'].get(key)) is bool for r in history):
+                discovery = discover_features(history, key)
+                report['feature_discovery'][key] = asdict(discovery)
+        # Keep old injected synthesis adapters compatible when disabled.
+        semantic_options = {"semantic_domain": self._semantic_domain} if self._semantic_domain else {}
+        search = synthesize_hypothesis_pool(original, history,
+                    max_hypotheses=max_hypotheses-1,
+                    max_candidates=self.symbolic_max_candidates,
+                    max_seconds=self.symbolic_max_seconds,
+                    sandbox_timeout_sec=self.sandbox_timeout_sec,
+                    verifier=verify_model_code, **semantic_options)
+        audit('synthesis', **asdict(search))
+        report['synthesis_reason'] = search.reason
+        pool = HypothesisPool(max_hypotheses=max_hypotheses,
+                    max_seconds=self.symbolic_max_seconds,
+                    sandbox_timeout_sec=self.sandbox_timeout_sec,
+                    verifier=verify_model_code, predictor=predict_with_model, **semantic_options)
+        update = pool.update([original, *search.candidates], history)
+        audit('initial_pool', **asdict(update))
+        if update.reason == 'domain_violation':
+            return finish('domain_violation')
+        if update.reason != 'complete' or update.unresolved:
+            return finish('verification_incomplete')
+        if len(pool.hypotheses) < 2:
+            return finish('insufficient_hypotheses')
+        planner = ExperimentPlanner(pool, authorize=authorize,
+                                    max_cost=max_cost)
+        def execute_and_record(proposal, *, timeout_sec):
+            if type(proposal.action) is not str:
+                raise ValueError('Controller requires string actions')
+            if self.env.get_state() != proposal.state or authorize(copy.deepcopy(proposal)) is not True:
+                raise RuntimeError('Stale or denied execution')
+            if not self._domain_ok(proposal.state):
+                raise ValueError('Experiment state outside semantic domain')
+            audit('execution_intent', proposal=asdict(proposal))
+            self._active_reconciliation_required = True
+            actual = execute(copy.deepcopy(proposal), timeout_sec=timeout_sec)
+            if type(actual) is not dict:
+                raise ValueError('Invalid observation')
+            self.store.log_transition(proposal.state, proposal.action, actual)
+            audit('observation', state=proposal.state, action=proposal.action, next_state=actual)
+            self._active_reconciliation_required = False
+            return actual
+        learner = ActiveLearner(planner, get_state=self.env.get_state,
+                    propose=propose, execute=execute_and_record, authorize=authorize,
+                    max_steps=max_steps, max_cost=max_cost, max_seconds=max_seconds)
+        result = learner.run(history)
+        audit('learning_result', **asdict(result))
+        report.update(attempted=result.attempted, reserved_cost=result.reserved_cost,
+                      surviving_hypotheses=result.hypothesis_ids,
+                      observations=len(result.steps))
+        if result.uncertain_experiment is not None:
+            self._active_reconciliation_required = True
+            return finish('execution_uncertain')
+        if not self._history_domain_ok(self.store.get_all_transitions()) or not self._domain_ok(self.env.get_state()):
+            return finish('domain_violation')
+        if result.reason != 'single_survivor' or not result.steps or len(pool.hypotheses) != 1:
+            return finish(result.reason)
+        candidate = pool.hypotheses[0].code
+        full_history = self.store.get_all_transitions()
+        if full_history != list(result.history) or self.model_code != original:
+            return finish('history_or_model_changed')
+        if compute_hypothesis_hash(candidate) == compute_hypothesis_hash(original):
+            return finish('original_survives')
+        if authorize_commit is None or authorize_commit(candidate, copy.deepcopy(full_history)) is not True:
+            return finish('commit_not_authorized')
+        verified = verify_model_code(candidate, copy.deepcopy(full_history), timeout_sec=self.sandbox_timeout_sec)
+        if not self._verified(verified, len(full_history)):
+            return finish('controller_verification_failed')
+        if self.store.get_all_transitions() != full_history or self.model_code != original:
+            return finish('history_or_model_changed')
+        if not self._history_domain_ok(full_history) or not self._domain_ok(self.env.get_state()):
+            return finish('domain_violation')
+        audit('commit_authorized', candidate_hash=compute_hypothesis_hash(candidate),
+              verified_transitions=len(full_history))
+        self._commit_model(candidate)
+        report['committed'] = True
+        return finish('committed')
+
     async def step_and_learn(self, action: str) -> StepOutcome:
         """Predict via sandboxed world model, execute in env, and self-patch on mismatch."""
+        if getattr(self, "_active_reconciliation_required", False):
+            raise RuntimeError("Previous active execution requires reconciliation")
         current_state = self.env.get_state()
+        if not self._domain_ok(current_state) or not self._history_domain_ok(self.store.get_all_transitions()):
+            raise ValueError("State or history outside semantic domain")
         predicted_state = predict_with_model(
             self.model_code,
             current_state,
@@ -205,9 +375,13 @@ class PredictionErrorController:
             timeout_sec=self.sandbox_timeout_sec,
         )
 
+        if not self._domain_ok(predicted_state):
+            raise ValueError("Prediction outside semantic domain")
         actual_state = self.env.step(action)
         self.store.log_transition(current_state, action, actual_state)
         transitions = self.store.get_all_transitions()
+        if not self._domain_ok(actual_state) or not self._history_domain_ok(transitions):
+            raise ValueError("Observed transition outside semantic domain; evidence retained")
 
         if predicted_state == actual_state:
             return StepOutcome(

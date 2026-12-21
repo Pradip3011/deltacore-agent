@@ -1,0 +1,245 @@
+{
+  "seed": 17452310830513263904,
+  "rows": [
+    {
+      "state": {
+        "x": 3.771096
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": 0.517699
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": -13.089163
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": -0.932321
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": -0.587736
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": -0.857866
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": 0.872955
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": -0.824031
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": -4.802979
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": -0.935101
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": -5.77124
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": -6.145112
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": 0.361914
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": 1.140317
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": 13.700396
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": 0.774233
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": 0.787844
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": 7.854181
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": -0.39516
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": 8.818857
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": 16.569173
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": 0.713353
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      }
+    },
+    {
+      "state": {
+        "x": -10.594061
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    },
+    {
+      "state": {
+        "x": -1.345717
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      }
+    }
+  ]
+}

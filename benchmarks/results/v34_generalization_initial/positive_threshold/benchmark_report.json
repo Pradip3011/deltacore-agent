@@ -1,0 +1,228 @@
+{
+  "status": "FAIL",
+  "sign": 1,
+  "seed": 17452310830513263904,
+  "baseline": {
+    "correct": 18,
+    "total": 24,
+    "accuracy": 0.75,
+    "errors": [
+      {
+        "index": 1,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 6,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 12,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 15,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 16,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 21,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      }
+    ]
+  },
+  "learned": {
+    "correct": 18,
+    "total": 24,
+    "accuracy": 0.75,
+    "errors": [
+      {
+        "index": 1,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 6,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 12,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 15,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 16,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 21,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      }
+    ]
+  },
+  "checks": {
+    "committed": false,
+    "model_changed": false,
+    "history_preserved": true,
+    "history_exact": false,
+    "observations_logged": true,
+    "unique_survivor": false,
+    "baseline_discriminating": true,
+    "positive_improvement": false,
+    "holdout_exact": false,
+    "holdout_isolated": true,
+    "frozen_model_unchanged": true,
+    "budget_respected": true,
+    "zero_provider_access": true
+  },
+  "initial_pool": {
+    "event": "initial_pool",
+    "accepted": [
+      "1b7c7f8d6bcb42a77c671affd7e8fbf278ee54d0aa2592ef1487fc11126542d1",
+      "43cb7ce8b1cc2493f9bfce715bc5f1996a1a1997b326c697dd2205cfa53576dc",
+      "e71fe1e346392bb41fcb43264e8d51d24ddd16c857c0920a242846ae69b528c8",
+      "237ab3baed4bbbe85a2f9661b8ad381f7e0c4289d88063c7f1039f61e8acdec6"
+    ],
+    "rejected": [],
+    "unresolved": [],
+    "reason": "complete"
+  },
+  "session": {
+    "reason": "no_informative_experiment",
+    "committed": false,
+    "model_version": 1,
+    "feature_discovery": {
+      "decision": {
+        "reason": "completed",
+        "scores": [
+          {
+            "feature": {
+              "operator": "field",
+              "keys": [
+                "x"
+              ]
+            },
+            "information_gain_bits": 0.9182958340544896,
+            "distinct_values": 3,
+            "singleton_fraction": 1.0
+          },
+          {
+            "feature": {
+              "operator": "action",
+              "keys": []
+            },
+            "information_gain_bits": 0.0,
+            "distinct_values": 1,
+            "singleton_fraction": 0.0
+          }
+        ],
+        "conflicting_groups": [],
+        "excluded_fields": [],
+        "evaluated": 2,
+        "elapsed_sec": 0.0
+      }
+    },
+    "audit_path": "H:\\deltacore-agent\\workspace\\generalization-v34-aapovqbo\\positive_threshold\\models\\active_learning_6b4aafee904d4541a9ecca658d197af8.jsonl",
+    "synthesis_reason": "hypothesis_budget",
+    "attempted": 2,
+    "reserved_cost": 2.0,
+    "surviving_hypotheses": [
+      "e71fe1e346392bb41fcb43264e8d51d24ddd16c857c0920a242846ae69b528c8",
+      "237ab3baed4bbbe85a2f9661b8ad381f7e0c4289d88063c7f1039f61e8acdec6"
+    ],
+    "observations": 2
+  },
+  "history_count": 5,
+  "provider_accesses": [],
+  "initial_sha256": "3a257c40584e8f6489ba4712bd6b93ecfd87ffd7f84071636a124479ad8ed470",
+  "learned_sha256": "3a257c40584e8f6489ba4712bd6b93ecfd87ffd7f84071636a124479ad8ed470",
+  "elapsed_sec": 20.59400000000096
+}

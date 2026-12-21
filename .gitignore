@@ -62,3 +62,8 @@ workspace/adaptive-generalization-v33-*/
 workspace/live-world-v32-*/
 
 workspace/real-world-v33-*/
+
+# V3.4 temporary benchmark workspaces
+workspace/generalization-v34-*/
+workspace/real-world-v34-*/
+workspace/v34_release_validation_report.json

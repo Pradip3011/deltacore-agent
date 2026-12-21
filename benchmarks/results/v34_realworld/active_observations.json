@@ -1,0 +1,39 @@
+[
+  {
+    "state": {
+      "x": -1
+    },
+    "action": "CHECK",
+    "next_state": {
+      "x": 0.5,
+      "decision": false
+    },
+    "source": {
+      "repo": "psf/requests",
+      "sha": "76dfda3dbbe33933fa68700320ad889a3b97aa6a",
+      "last_page": 65,
+      "page": 67,
+      "count": 0,
+      "request": 6
+    }
+  },
+  {
+    "state": {
+      "x": 0.5,
+      "decision": false
+    },
+    "action": "CHECK",
+    "next_state": {
+      "x": 0.5,
+      "decision": true
+    },
+    "source": {
+      "repo": "psf/requests",
+      "sha": "76dfda3dbbe33933fa68700320ad889a3b97aa6a",
+      "last_page": 65,
+      "page": 64,
+      "count": 100,
+      "request": 7
+    }
+  }
+]

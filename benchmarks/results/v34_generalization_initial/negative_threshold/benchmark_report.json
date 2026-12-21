@@ -1,0 +1,160 @@
+{
+  "status": "PASS",
+  "sign": -1,
+  "seed": 6114078062578766214,
+  "baseline": {
+    "correct": 18,
+    "total": 24,
+    "accuracy": 0.75,
+    "errors": [
+      {
+        "index": 1,
+        "predicted": {
+          "x": -0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": -0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 7,
+        "predicted": {
+          "x": -0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": -0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 8,
+        "predicted": {
+          "x": -0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": -0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 17,
+        "predicted": {
+          "x": -0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": -0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 21,
+        "predicted": {
+          "x": -0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": -0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 22,
+        "predicted": {
+          "x": -0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": -0.5,
+          "decision": true
+        }
+      }
+    ]
+  },
+  "learned": {
+    "correct": 24,
+    "total": 24,
+    "accuracy": 1.0,
+    "errors": []
+  },
+  "checks": {
+    "committed": true,
+    "model_changed": true,
+    "history_preserved": true,
+    "history_exact": true,
+    "observations_logged": true,
+    "unique_survivor": true,
+    "baseline_discriminating": true,
+    "positive_improvement": true,
+    "holdout_exact": true,
+    "holdout_isolated": true,
+    "frozen_model_unchanged": true,
+    "budget_respected": true,
+    "zero_provider_access": true
+  },
+  "initial_pool": {
+    "event": "initial_pool",
+    "accepted": [
+      "00fdc461c41fd93e53c52e61cb6bba4de6744c282e6814ee9e06fb76e88359fb",
+      "40498339137b477c443d3fafc7ca1e992318c00ad623d07a22f1652892fb9a9b",
+      "363f6d165508245b69fc70a21ce0c3e54a96da0714c10b6ddbdf6560678fb9cd",
+      "bbb696285256b7443154d963e6afb2c016a79e7a3d8cdbf4bfdbd081131e11bd"
+    ],
+    "rejected": [],
+    "unresolved": [],
+    "reason": "complete"
+  },
+  "session": {
+    "reason": "committed",
+    "committed": true,
+    "model_version": 2,
+    "feature_discovery": {
+      "decision": {
+        "reason": "completed",
+        "scores": [
+          {
+            "feature": {
+              "operator": "field",
+              "keys": [
+                "x"
+              ]
+            },
+            "information_gain_bits": 0.9182958340544896,
+            "distinct_values": 3,
+            "singleton_fraction": 1.0
+          },
+          {
+            "feature": {
+              "operator": "action",
+              "keys": []
+            },
+            "information_gain_bits": 0.0,
+            "distinct_values": 1,
+            "singleton_fraction": 0.0
+          }
+        ],
+        "conflicting_groups": [],
+        "excluded_fields": [],
+        "evaluated": 2,
+        "elapsed_sec": 0.0
+      }
+    },
+    "audit_path": "H:\\deltacore-agent\\workspace\\generalization-v34-aapovqbo\\negative_threshold\\models\\active_learning_43bba793a9ef48f0939364f347114845.jsonl",
+    "synthesis_reason": "hypothesis_budget",
+    "attempted": 2,
+    "reserved_cost": 2.0,
+    "surviving_hypotheses": [
+      "00fdc461c41fd93e53c52e61cb6bba4de6744c282e6814ee9e06fb76e88359fb"
+    ],
+    "observations": 2
+  },
+  "history_count": 5,
+  "provider_accesses": [],
+  "initial_sha256": "f2a951edde683066bb06f2409c6b8d2fbc627fae909c8bb8eed2516480858351",
+  "learned_sha256": "894a1b113703124264db64cd2a258c3636e7e37cdad61427227d02b7aa7a95d5",
+  "elapsed_sec": 15.968000000000757
+}

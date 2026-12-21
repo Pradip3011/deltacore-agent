@@ -1,0 +1,32 @@
+[
+  {
+    "state": {
+      "x": 0
+    },
+    "action": "CHECK",
+    "next_state": {
+      "x": 0.5,
+      "decision": false
+    }
+  },
+  {
+    "state": {
+      "x": 1
+    },
+    "action": "CHECK",
+    "next_state": {
+      "x": 0.5,
+      "decision": true
+    }
+  },
+  {
+    "state": {
+      "x": 3
+    },
+    "action": "CHECK",
+    "next_state": {
+      "x": 0.5,
+      "decision": true
+    }
+  }
+]

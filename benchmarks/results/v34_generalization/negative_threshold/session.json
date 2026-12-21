@@ -1,0 +1,47 @@
+{
+  "reason": "committed",
+  "committed": true,
+  "model_version": 2,
+  "feature_discovery": {
+    "decision": {
+      "reason": "completed",
+      "scores": [
+        {
+          "feature": {
+            "operator": "field",
+            "keys": [
+              "x"
+            ]
+          },
+          "information_gain_bits": 0.9182958340544896,
+          "distinct_values": 3,
+          "singleton_fraction": 1.0
+        },
+        {
+          "feature": {
+            "operator": "action",
+            "keys": []
+          },
+          "information_gain_bits": 0.0,
+          "distinct_values": 1,
+          "singleton_fraction": 0.0
+        }
+      ],
+      "conflicting_groups": [],
+      "excluded_fields": [],
+      "evaluated": 2,
+      "elapsed_sec": 0.0
+    }
+  },
+  "semantic_domain": {
+    "x": "finite_number"
+  },
+  "audit_path": "H:\\deltacore-agent\\workspace\\generalization-v34-semantic-ci49ykdc\\negative_threshold\\models\\active_learning_49ea3e073738482098f1bebb8c8cd287.jsonl",
+  "synthesis_reason": "hypothesis_budget",
+  "attempted": 2,
+  "reserved_cost": 2.0,
+  "surviving_hypotheses": [
+    "00fdc461c41fd93e53c52e61cb6bba4de6744c282e6814ee9e06fb76e88359fb"
+  ],
+  "observations": 2
+}

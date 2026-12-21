@@ -1,0 +1,366 @@
+{
+  "status": "PASS",
+  "benchmark_revision": "3.4.10",
+  "controlled_simulation": true,
+  "fresh_process_replay_tested": false,
+  "real_world_tested": false,
+  "candidate_fixtures_used": false,
+  "cases": {
+    "positive_threshold": {
+      "status": "PASS",
+      "sign": 1,
+      "seed": 4986512564435503676,
+      "baseline": {
+        "correct": 18,
+        "total": 24,
+        "accuracy": 0.75,
+        "errors": [
+          {
+            "index": 2,
+            "predicted": {
+              "x": 0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": 0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 4,
+            "predicted": {
+              "x": 0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": 0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 6,
+            "predicted": {
+              "x": 0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": 0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 10,
+            "predicted": {
+              "x": 0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": 0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 11,
+            "predicted": {
+              "x": 0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": 0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 12,
+            "predicted": {
+              "x": 0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": 0.5,
+              "decision": true
+            }
+          }
+        ]
+      },
+      "learned": {
+        "correct": 24,
+        "total": 24,
+        "accuracy": 1.0,
+        "errors": []
+      },
+      "checks": {
+        "committed": true,
+        "model_changed": true,
+        "history_preserved": true,
+        "history_exact": true,
+        "observations_logged": true,
+        "unique_survivor": true,
+        "baseline_discriminating": true,
+        "positive_improvement": true,
+        "holdout_exact": true,
+        "holdout_isolated": true,
+        "frozen_model_unchanged": true,
+        "budget_respected": true,
+        "zero_provider_access": true,
+        "semantic_domain_enabled": true,
+        "domain_violation_blocked": true,
+        "domain_valid_evidence": true,
+        "commit_authorization_audited": true,
+        "semantic_duplicate_handling": true
+      },
+      "initial_pool": {
+        "event": "initial_pool",
+        "accepted": [
+          "1b7c7f8d6bcb42a77c671affd7e8fbf278ee54d0aa2592ef1487fc11126542d1",
+          "43cb7ce8b1cc2493f9bfce715bc5f1996a1a1997b326c697dd2205cfa53576dc",
+          "e71fe1e346392bb41fcb43264e8d51d24ddd16c857c0920a242846ae69b528c8",
+          "9c81488d492257709524914c1516cfd92fe8a55af51607430bbd44ac4cd0ec5c"
+        ],
+        "rejected": [],
+        "unresolved": [],
+        "reason": "complete",
+        "semantic_duplicates": []
+      },
+      "semantic_duplicate_records": [
+        [
+          "237ab3baed4bbbe85a2f9661b8ad381f7e0c4289d88063c7f1039f61e8acdec6",
+          "e71fe1e346392bb41fcb43264e8d51d24ddd16c857c0920a242846ae69b528c8"
+        ],
+        [
+          "bd8d633f8dcfc3b10808848907034a468349268990a8ca00ae8b766db30864e0",
+          "1b7c7f8d6bcb42a77c671affd7e8fbf278ee54d0aa2592ef1487fc11126542d1"
+        ],
+        [
+          "940b36e17cff30556abcab7ca46e0942a8676c0c58930f55b28ac6c1c375a902",
+          "cec4535bd0281e2053aed1e2486a56d61c69bc5e2bc7c566900b6c5216e8ad08"
+        ]
+      ],
+      "semantic_duplicate_gate_applicable": true,
+      "domain_guard_probe": true,
+      "session": {
+        "reason": "committed",
+        "committed": true,
+        "model_version": 2,
+        "feature_discovery": {
+          "decision": {
+            "reason": "completed",
+            "scores": [
+              {
+                "feature": {
+                  "operator": "field",
+                  "keys": [
+                    "x"
+                  ]
+                },
+                "information_gain_bits": 0.9182958340544896,
+                "distinct_values": 3,
+                "singleton_fraction": 1.0
+              },
+              {
+                "feature": {
+                  "operator": "action",
+                  "keys": []
+                },
+                "information_gain_bits": 0.0,
+                "distinct_values": 1,
+                "singleton_fraction": 0.0
+              }
+            ],
+            "conflicting_groups": [],
+            "excluded_fields": [],
+            "evaluated": 2,
+            "elapsed_sec": 0.0
+          }
+        },
+        "semantic_domain": {
+          "x": "finite_number"
+        },
+        "audit_path": "H:\\deltacore-agent\\workspace\\generalization-v34-semantic-ci49ykdc\\positive_threshold\\models\\active_learning_86dc5373668b4a2a8bde0123497547a3.jsonl",
+        "synthesis_reason": "hypothesis_budget",
+        "attempted": 2,
+        "reserved_cost": 2.0,
+        "surviving_hypotheses": [
+          "e71fe1e346392bb41fcb43264e8d51d24ddd16c857c0920a242846ae69b528c8"
+        ],
+        "observations": 2
+      },
+      "history_count": 5,
+      "provider_accesses": [],
+      "initial_sha256": "3a257c40584e8f6489ba4712bd6b93ecfd87ffd7f84071636a124479ad8ed470",
+      "learned_sha256": "4fcf09497e4e1f0ff037e679648f54e6688ca4ab079035fe65f42622720d2889",
+      "elapsed_sec": 17.42199999999866
+    },
+    "negative_threshold": {
+      "status": "PASS",
+      "sign": -1,
+      "seed": 1961613940188646262,
+      "baseline": {
+        "correct": 18,
+        "total": 24,
+        "accuracy": 0.75,
+        "errors": [
+          {
+            "index": 3,
+            "predicted": {
+              "x": -0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": -0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 5,
+            "predicted": {
+              "x": -0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": -0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 7,
+            "predicted": {
+              "x": -0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": -0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 11,
+            "predicted": {
+              "x": -0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": -0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 14,
+            "predicted": {
+              "x": -0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": -0.5,
+              "decision": true
+            }
+          },
+          {
+            "index": 21,
+            "predicted": {
+              "x": -0.5,
+              "decision": false
+            },
+            "expected": {
+              "x": -0.5,
+              "decision": true
+            }
+          }
+        ]
+      },
+      "learned": {
+        "correct": 24,
+        "total": 24,
+        "accuracy": 1.0,
+        "errors": []
+      },
+      "checks": {
+        "committed": true,
+        "model_changed": true,
+        "history_preserved": true,
+        "history_exact": true,
+        "observations_logged": true,
+        "unique_survivor": true,
+        "baseline_discriminating": true,
+        "positive_improvement": true,
+        "holdout_exact": true,
+        "holdout_isolated": true,
+        "frozen_model_unchanged": true,
+        "budget_respected": true,
+        "zero_provider_access": true,
+        "semantic_domain_enabled": true,
+        "domain_violation_blocked": true,
+        "domain_valid_evidence": true,
+        "commit_authorization_audited": true
+      },
+      "initial_pool": {
+        "event": "initial_pool",
+        "accepted": [
+          "00fdc461c41fd93e53c52e61cb6bba4de6744c282e6814ee9e06fb76e88359fb",
+          "40498339137b477c443d3fafc7ca1e992318c00ad623d07a22f1652892fb9a9b",
+          "363f6d165508245b69fc70a21ce0c3e54a96da0714c10b6ddbdf6560678fb9cd",
+          "bbb696285256b7443154d963e6afb2c016a79e7a3d8cdbf4bfdbd081131e11bd"
+        ],
+        "rejected": [],
+        "unresolved": [],
+        "reason": "complete",
+        "semantic_duplicates": []
+      },
+      "semantic_duplicate_records": [],
+      "semantic_duplicate_gate_applicable": false,
+      "domain_guard_probe": true,
+      "session": {
+        "reason": "committed",
+        "committed": true,
+        "model_version": 2,
+        "feature_discovery": {
+          "decision": {
+            "reason": "completed",
+            "scores": [
+              {
+                "feature": {
+                  "operator": "field",
+                  "keys": [
+                    "x"
+                  ]
+                },
+                "information_gain_bits": 0.9182958340544896,
+                "distinct_values": 3,
+                "singleton_fraction": 1.0
+              },
+              {
+                "feature": {
+                  "operator": "action",
+                  "keys": []
+                },
+                "information_gain_bits": 0.0,
+                "distinct_values": 1,
+                "singleton_fraction": 0.0
+              }
+            ],
+            "conflicting_groups": [],
+            "excluded_fields": [],
+            "evaluated": 2,
+            "elapsed_sec": 0.0
+          }
+        },
+        "semantic_domain": {
+          "x": "finite_number"
+        },
+        "audit_path": "H:\\deltacore-agent\\workspace\\generalization-v34-semantic-ci49ykdc\\negative_threshold\\models\\active_learning_49ea3e073738482098f1bebb8c8cd287.jsonl",
+        "synthesis_reason": "hypothesis_budget",
+        "attempted": 2,
+        "reserved_cost": 2.0,
+        "surviving_hypotheses": [
+          "00fdc461c41fd93e53c52e61cb6bba4de6744c282e6814ee9e06fb76e88359fb"
+        ],
+        "observations": 2
+      },
+      "history_count": 5,
+      "provider_accesses": [],
+      "initial_sha256": "f2a951edde683066bb06f2409c6b8d2fbc627fae909c8bb8eed2516480858351",
+      "learned_sha256": "894a1b113703124264db64cd2a258c3636e7e37cdad61427227d02b7aa7a95d5",
+      "elapsed_sec": 17.34400000000096
+    }
+  }
+}

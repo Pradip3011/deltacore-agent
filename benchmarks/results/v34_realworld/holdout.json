@@ -1,0 +1,221 @@
+{
+  "seed": 15180568556571111478,
+  "rows": [
+    {
+      "state": {
+        "x": 0
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      },
+      "source": {
+        "repo": "pypa/pip",
+        "sha": "4a58567566995695d5b3ca5c7699316cc92a30c0",
+        "last_page": 166,
+        "page": 166,
+        "count": 25,
+        "request": 10
+      }
+    },
+    {
+      "state": {
+        "x": 2.5
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      },
+      "source": {
+        "repo": "pypa/pip",
+        "sha": "4a58567566995695d5b3ca5c7699316cc92a30c0",
+        "last_page": 166,
+        "page": 161,
+        "count": 100,
+        "request": 11
+      }
+    },
+    {
+      "state": {
+        "x": 0.5
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      },
+      "source": {
+        "repo": "pypa/pip",
+        "sha": "4a58567566995695d5b3ca5c7699316cc92a30c0",
+        "last_page": 166,
+        "page": 165,
+        "count": 100,
+        "request": 12
+      }
+    },
+    {
+      "state": {
+        "x": -1
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      },
+      "source": {
+        "repo": "pypa/pip",
+        "sha": "4a58567566995695d5b3ca5c7699316cc92a30c0",
+        "last_page": 166,
+        "page": 168,
+        "count": 0,
+        "request": 13
+      }
+    },
+    {
+      "state": {
+        "x": 1
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      },
+      "source": {
+        "repo": "pytest-dev/pytest",
+        "sha": "1ea3d2a3d4b1d1f58907e2764291d3149d44c242",
+        "last_page": 181,
+        "page": 179,
+        "count": 100,
+        "request": 16
+      }
+    },
+    {
+      "state": {
+        "x": 0
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      },
+      "source": {
+        "repo": "pytest-dev/pytest",
+        "sha": "1ea3d2a3d4b1d1f58907e2764291d3149d44c242",
+        "last_page": 181,
+        "page": 181,
+        "count": 59,
+        "request": 17
+      }
+    },
+    {
+      "state": {
+        "x": -1
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      },
+      "source": {
+        "repo": "pytest-dev/pytest",
+        "sha": "1ea3d2a3d4b1d1f58907e2764291d3149d44c242",
+        "last_page": 181,
+        "page": 183,
+        "count": 0,
+        "request": 18
+      }
+    },
+    {
+      "state": {
+        "x": 0.5
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      },
+      "source": {
+        "repo": "pytest-dev/pytest",
+        "sha": "1ea3d2a3d4b1d1f58907e2764291d3149d44c242",
+        "last_page": 181,
+        "page": 180,
+        "count": 100,
+        "request": 19
+      }
+    },
+    {
+      "state": {
+        "x": -1
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      },
+      "source": {
+        "repo": "django/django",
+        "sha": "75c356457b9c742933124e6dc2eb7422135c5c30",
+        "last_page": 353,
+        "page": 355,
+        "count": 0,
+        "request": 22
+      }
+    },
+    {
+      "state": {
+        "x": 0
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": false
+      },
+      "source": {
+        "repo": "django/django",
+        "sha": "75c356457b9c742933124e6dc2eb7422135c5c30",
+        "last_page": 353,
+        "page": 353,
+        "count": 9,
+        "request": 23
+      }
+    },
+    {
+      "state": {
+        "x": 0.5
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      },
+      "source": {
+        "repo": "django/django",
+        "sha": "75c356457b9c742933124e6dc2eb7422135c5c30",
+        "last_page": 353,
+        "page": 352,
+        "count": 100,
+        "request": 24
+      }
+    },
+    {
+      "state": {
+        "x": 2.5
+      },
+      "action": "CHECK",
+      "next_state": {
+        "x": 0.5,
+        "decision": true
+      },
+      "source": {
+        "repo": "django/django",
+        "sha": "75c356457b9c742933124e6dc2eb7422135c5c30",
+        "last_page": 353,
+        "page": 348,
+        "count": 100,
+        "request": 25
+      }
+    }
+  ]
+}

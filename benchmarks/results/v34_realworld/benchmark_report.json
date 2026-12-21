@@ -1,0 +1,122 @@
+{
+  "status": "PASS",
+  "baseline": {
+    "correct": 9,
+    "total": 12,
+    "errors": [
+      {
+        "index": 2,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 7,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      },
+      {
+        "index": 10,
+        "predicted": {
+          "x": 0.5,
+          "decision": false
+        },
+        "expected": {
+          "x": 0.5,
+          "decision": true
+        }
+      }
+    ]
+  },
+  "learned": {
+    "correct": 12,
+    "total": 12,
+    "errors": []
+  },
+  "checks": {
+    "committed": true,
+    "model_changed": true,
+    "history_preserved": true,
+    "history_exact": true,
+    "observations_logged": true,
+    "unique_survivor": true,
+    "baseline_discriminating": true,
+    "positive_improvement": true,
+    "holdout_exact": true,
+    "holdout_isolated": true,
+    "frozen_model_unchanged": true,
+    "budget_respected": true,
+    "zero_provider_access": true,
+    "domain_valid_evidence": true,
+    "commit_authorization_audited": true
+  },
+  "session": {
+    "reason": "committed",
+    "committed": true,
+    "model_version": 2,
+    "feature_discovery": {
+      "decision": {
+        "reason": "completed",
+        "scores": [
+          {
+            "feature": {
+              "operator": "field",
+              "keys": [
+                "x"
+              ]
+            },
+            "information_gain_bits": 0.9182958340544896,
+            "distinct_values": 3,
+            "singleton_fraction": 1.0
+          },
+          {
+            "feature": {
+              "operator": "action",
+              "keys": []
+            },
+            "information_gain_bits": 0.0,
+            "distinct_values": 1,
+            "singleton_fraction": 0.0
+          }
+        ],
+        "conflicting_groups": [],
+        "excluded_fields": [],
+        "evaluated": 2,
+        "elapsed_sec": 0.0
+      }
+    },
+    "semantic_domain": {
+      "x": "finite_number"
+    },
+    "audit_path": "H:\\deltacore-agent\\workspace\\real-world-v34-_tkkdxjj\\models\\active_learning_f2231dd91687452a94a0a377dbb62dea.jsonl",
+    "synthesis_reason": "hypothesis_budget",
+    "attempted": 2,
+    "reserved_cost": 2.0,
+    "surviving_hypotheses": [
+      "e71fe1e346392bb41fcb43264e8d51d24ddd16c857c0920a242846ae69b528c8"
+    ],
+    "observations": 2
+  },
+  "history_count": 5,
+  "initial_sha256": "3a257c40584e8f6489ba4712bd6b93ecfd87ffd7f84071636a124479ad8ed470",
+  "learned_sha256": "4fcf09497e4e1f0ff037e679648f54e6688ca4ab079035fe65f42622720d2889",
+  "http_requests": 25,
+  "provider_accesses": [],
+  "elapsed_sec": 28.764999999999418,
+  "candidate_fixtures_used": false,
+  "external_service": "GitHub REST API",
+  "controlled_adapter": true,
+  "fresh_process_replay_tested": false,
+  "holdout_feature_values_may_overlap": true
+}

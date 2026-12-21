@@ -1,0 +1,47 @@
+{
+  "reason": "committed",
+  "committed": true,
+  "model_version": 2,
+  "feature_discovery": {
+    "decision": {
+      "reason": "completed",
+      "scores": [
+        {
+          "feature": {
+            "operator": "field",
+            "keys": [
+              "x"
+            ]
+          },
+          "information_gain_bits": 0.9182958340544896,
+          "distinct_values": 3,
+          "singleton_fraction": 1.0
+        },
+        {
+          "feature": {
+            "operator": "action",
+            "keys": []
+          },
+          "information_gain_bits": 0.0,
+          "distinct_values": 1,
+          "singleton_fraction": 0.0
+        }
+      ],
+      "conflicting_groups": [],
+      "excluded_fields": [],
+      "evaluated": 2,
+      "elapsed_sec": 0.0
+    }
+  },
+  "semantic_domain": {
+    "x": "finite_number"
+  },
+  "audit_path": "H:\\deltacore-agent\\workspace\\real-world-v34-_tkkdxjj\\models\\active_learning_f2231dd91687452a94a0a377dbb62dea.jsonl",
+  "synthesis_reason": "hypothesis_budget",
+  "attempted": 2,
+  "reserved_cost": 2.0,
+  "surviving_hypotheses": [
+    "e71fe1e346392bb41fcb43264e8d51d24ddd16c857c0920a242846ae69b528c8"
+  ],
+  "observations": 2
+}
