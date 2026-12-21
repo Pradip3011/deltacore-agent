@@ -1,196 +1,195 @@
+"""DeltaCore V3.2 phase 1: non-destructive, two-process recovery regression.
+Run seed and verify as separate commands. Uses the V3.0 adaptation fixture.
+"""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import sqlite3
+import subprocess
+import sys
+from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
-import httpx
-
-from app.memory.db import DeltaCoreDB, SQLiteTransitionStore, compute_regime_signature
+from app.memory.db import DeltaCoreDB, compute_regime_signature
 from app.workers.continual_loop import AutonomousLearningWorker
 
-DB_PATH = Path("workspace/e2e_transfer_gate.db")
-SNAPSHOT_PATH = Path("workspace/restart_recovery_snapshot.json")
+DOMAIN = 'qa_automation'
+DISCOVERY = 'long-term-stream'
+HOLDOUT = 'long-term-holdout'
+LIMITS = ['playwright-chromium', 'timeout<=30s', 'p95_step_sla<=2s']
+REG = compute_regime_signature(LIMITS)
+OTHER_LIMITS = [
+    ['playwright-webkit', 'timeout<=30s', 'p95_step_sla<=2s'],
+    ['playwright-chromium', 'timeout<=2s', 'strict_zero_retry_invariant'],
+]
+REQUIRED = {'rules', 'state_transitions', 'consolidation_runs', 'audit_logs',
+            'consolidation_checkpoints', 'consolidation_evidence_v3'}
 
-LIMITS_A = ["playwright-chromium", "timeout<=30s", "p95_step_sla<=2s"]
-LIMITS_B = ["playwright-webkit", "timeout<=30s", "p95_step_sla<=2s"]
-LIMITS_C = ["playwright-chromium", "timeout<=2s", "strict_zero_retry_invariant"]
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
 
 
-def _db_snapshot(db_path: Path) -> dict:
-    conn = sqlite3.connect(db_path)
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(',', ':'),
+                      allow_nan=False, default=lambda x: {'blob_hex': x.hex()} if isinstance(x, bytes) else str(x))
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode('utf-8')).hexdigest()
+
+
+def readonly(path):
+    require(path.is_file(), f'Database not found: {path}')
+    return sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=30)
+
+
+def snapshot(path):
+    with closing(readonly(path)) as conn:
+        conn.execute('BEGIN')
+        require(conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'SQLite integrity failure')
+        require(not conn.execute('PRAGMA foreign_key_check').fetchall(), 'Foreign key failure')
+        schema = conn.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name').fetchall()
+        names = [r[1] for r in schema if r[0] == 'table']
+        require(REQUIRED <= set(names), f'Missing tables: {REQUIRED-set(names)}')
+        tables = {}
+        for name in names:
+            quoted = '"' + name.replace('"', '""') + '"'
+            cursor = conn.execute(f'SELECT * FROM {quoted}')
+            columns = [d[0] for d in cursor.description]
+            rows = sorted(canonical(row) for row in cursor)
+            tables[name] = {'rows': len(rows), 'digest': digest([columns, rows])}
+        result = {'schema_digest': digest(schema), 'tables': tables}
+        result['digest'] = digest(result)
+        return result
+
+
+def validate(path, tasks):
+    active_expected = (tasks+1)//3
+    quarantine_expected = (tasks+2)//3+1
+    with closing(readonly(path)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute('BEGIN')
+        rules = list(conn.execute('SELECT * FROM rules'))
+        counts = Counter(r['status'] for r in rules)
+        require(counts == {'active': active_expected, 'quarantined': quarantine_expected}, f'Unexpected lifecycle counts: {counts}')
+        transitions = {r['id']: r for r in conn.execute('SELECT * FROM state_transitions')}
+        ledger = {r['transition_id']: r for r in conn.execute('SELECT * FROM consolidation_evidence_v3')}
+        require(len(ledger) == 3*active_expected, 'Discovery ledger count mismatch')
+        require(len(transitions) == 6*active_expected, 'Transition count mismatch')
+        used_discovery, used_holdout = set(), set()
+        for rule in rules:
+            if rule['status'] != 'active':
+                continue
+            require(rule['regime_signature'] == REG and rule['domain'] == DOMAIN, 'Active regime mismatch')
+            require(rule['source_session_id'] == DISCOVERY, 'Rule discovery environment mismatch')
+            evidence = json.loads(rule['evidence_ids_json'])
+            d_ids = [int(e.split(':')[-1]) for e in evidence if e.startswith('trace:id:')]
+            h_ids = [int(e.split(':')[-1]) for e in evidence if e.startswith('replay_ok:id:')]
+            require(len(d_ids) == len(set(d_ids)) == len(h_ids) == len(set(h_ids)) == 3, 'Invalid evidence counts')
+            require(not set(d_ids)&set(h_ids), 'Overlapping evidence')
+            require(not used_discovery.intersection(d_ids) and not used_holdout.intersection(h_ids), 'Evidence reused across rules')
+            used_discovery.update(d_ids); used_holdout.update(h_ids)
+            sources = []
+            for ids, env, role in [(d_ids, DISCOVERY, 'discovery'), (h_ids, HOLDOUT, 'holdout')]:
+                runs = set()
+                for tid in ids:
+                    row = transitions[tid]
+                    state = json.loads(row['state_json'])
+                    outcome = json.loads(row['next_state_json'])
+                    require(row['env_id'] == env and state.get('evidence_role') == role, 'Evidence role/environment mismatch')
+                    require(json.loads(row['action']) == json.loads(rule['action_rule']), 'Evidence action mismatch')
+                    require(compute_regime_signature(state['technical_limits']) == REG, 'Evidence regime mismatch')
+                    require(outcome.get('ok') is True and not outcome.get('failed') and not outcome.get('violations') and outcome.get('invariant_ok') is not False, 'Evidence outcome mismatch')
+                    source = state.get('source_run_id')
+                    require(isinstance(source, str) and source.strip(), 'Missing source provenance')
+                    runs.add(source)
+                    if role == 'discovery':
+                        item = ledger[tid]
+                        require(item['env_id'] == env and item['domain'] == DOMAIN and item['regime'] == REG and item['action'] == rule['action_rule'] and item['outcome'] == 'success', 'Ledger mismatch')
+                    else:
+                        require(tid not in ledger and row['created_at'] > rule['created_at'], 'Invalid holdout provenance')
+                require(len(runs) == 1, 'Unexpected source grouping')
+                sources.append(runs)
+            require(not sources[0]&sources[1], 'Shared discovery and holdout source')
+        require(used_discovery == set(ledger), 'Unaccounted discovery ledger entries')
+        require(used_discovery | used_holdout == set(transitions), 'Unaccounted transitions')
+        checkpoint = conn.execute('SELECT last_transition_id FROM consolidation_checkpoints WHERE env_id=? AND domain=? AND regime_signature=?', (DISCOVERY, DOMAIN, REG)).fetchone()
+        require(checkpoint is not None and checkpoint[0] == max(used_discovery), 'Checkpoint mismatch')
+        require(conn.execute('SELECT COUNT(*) FROM consolidation_runs WHERE promoted=1').fetchone()[0] == active_expected, 'Promotion count mismatch')
+        require(conn.execute("SELECT COUNT(*) FROM audit_logs WHERE event_type='candidate_promoted_after_replay'").fetchone()[0] == active_expected, 'Promotion audit mismatch')
+        return {'active': active_expected, 'quarantined': quarantine_expected, 'checkpoint': checkpoint[0], 'discovery_rows': len(ledger), 'holdout_rows': len(used_holdout)}
+
+
+def seed(directory, tasks, source):
+    require(not directory.exists(), f'Recovery directory already exists: {directory}; choose a new --run-dir')
+    directory.mkdir(parents=True, exist_ok=False)
+    if source is None:
+        script = Path(__file__).resolve().with_name('test_adaptation_stream.py')
+        result = subprocess.run([sys.executable, str(script), '--tasks', str(tasks), '--max-rules', str((tasks+1)//3+(tasks+2)//3+1)], check=True, capture_output=True, text=True)
+        print(result.stdout, end='')
+        reports = [line.removeprefix('REPORT: ').strip() for line in result.stdout.splitlines() if line.startswith('REPORT: ')]
+        require(len(reports) == 1, 'Expected one adaptation report path')
+        source = Path(reports[0]).parent / 'adaptation.db'
+    target = directory / 'recovery.db'
+    # SQLite online backup includes committed WAL contents; never copy a live DB with shutil.
+    with closing(readonly(source)) as src, closing(sqlite3.connect(target)) as dst:
+        src.backup(dst)
+    metrics = validate(target, tasks)
+    baseline = {'version': '3.2-phase1', 'tasks': tasks, 'source': str(source.resolve()), 'snapshot': snapshot(target), 'metrics': metrics}
+    (directory/'baseline.json').write_text(json.dumps(baseline, indent=2), encoding='utf-8')
+    print('SEED PASSED:', json.dumps(metrics), '| digest:', baseline['snapshot']['digest'])
+    print('RECOVERY DIRECTORY:', directory.resolve())
+
+
+def verify(directory):
+    target = directory/'recovery.db'
+    baseline = json.loads((directory/'baseline.json').read_text(encoding='utf-8'))
+    require(baseline['version'] == '3.2-phase1', 'Unsupported baseline')
+    expected = baseline['snapshot']
+    require(snapshot(target) == expected, 'Persistent state differs before engine initialization')
+    db = DeltaCoreDB(f'sqlite:///{target.resolve().as_posix()}')
     try:
-        rules = conn.execute(
-            "SELECT rule_id, regime_signature, status, updated_at FROM rules ORDER BY rule_id"
-        ).fetchall()
-        runs = conn.execute(
-            "SELECT run_id, anchor_regime_signature, target_regime_signature, promoted, status "
-            "FROM consolidation_runs ORDER BY created_at, consolidation_id"
-        ).fetchall()
-        audit_types = conn.execute(
-            "SELECT event_type, run_id FROM audit_logs ORDER BY id"
-        ).fetchall()
-    finally:
-        conn.close()
-
-    payload = {"rules": rules, "runs": runs, "audit_types": audit_types}
-    digest = hashlib.sha256(json.dumps(payload, default=str).encode("utf-8")).hexdigest()
-    return {"digest": digest, "rules": rules, "runs": runs, "audit_types": audit_types}
-
-
-def run_seed(reg_a: str) -> None:
-    for p in Path("workspace").glob("e2e_transfer_gate.db*"):
-        p.unlink(missing_ok=True)
-    SNAPSHOT_PATH.unlink(missing_ok=True)
-
-    db = DeltaCoreDB(f"sqlite:///./{DB_PATH.as_posix()}")
-    worker = AutonomousLearningWorker(db, max_promotions_per_cycle=2)
-    store_holdout = SQLiteTransitionStore(db, env_id="replay-holdout-prod")
-
-    try:
-        failure_event = {
-            "tool_name": "playwright_runner",
-            "result": {
-                "ok": False,
-                "invariant_ok": False,
-                "violations": ["detached_frame_on_checkout_modal"],
-                "technical_limits": LIMITS_A,
-            },
-        }
-        cycle_fail = worker.run_cycle(
-            domain="qa_automation",
-            env_id="replay-holdout-prod",
-            regime_signature=reg_a,
-            recent_tool_failures=[failure_event],
-            retention_score=0.95,
-            ood_pass_rate_delta=0.02,
-            run_id="run-novel-fail-1",
-            source_run_id="run-novel-fail-1",
-        )
-        assert any(rid.startswith("draft-qa_automation-") for rid in cycle_fail.quarantined_by_hook)
-
-        for i in range(3):
-            store_holdout.log_transition(
-                state={
-                    "locator": "frameLocator('#checkout').getByRole('button', name='Pay')",
-                    "technical_limits": LIMITS_A,
-                    "source_run_id": "run-fix-a-2",
-                },
-                action=json.dumps({"type": "wait_for_frame_and_click", "target": "checkout-pay"}),
-                next_state={"ok": True, "step": i + 1, "duration_ms": 420},
-            )
-
-        cycle_promo = worker.run_cycle(
-            domain="qa_automation",
-            env_id="replay-holdout-prod",
-            regime_signature=reg_a,
-            recent_tool_failures=[],
-            retention_score=0.96,
-            ood_pass_rate_delta=0.04,
-            run_id="run-holdout-a-3",
-            source_run_id="run-fix-a-2",
-        )
-        assert "auto-qa_automation-58632c66a5ce" in cycle_promo.promoted_rules
-    finally:
-        db.close()
-
-    snap = _db_snapshot(DB_PATH)
-    SNAPSHOT_PATH.write_text(json.dumps(snap, indent=2), encoding="utf-8")
-    print("SEED OK | digest:", snap["digest"][:16], "| rules:", len(snap["rules"]))
-
-
-def run_verify(reg_a: str, reg_b: str, reg_c: str, base_url: str) -> None:
-    assert SNAPSHOT_PATH.exists(), "Run --phase seed first."
-    before = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
-    before_rules = {r[0]: (r[1], r[2], r[3]) for r in before["rules"]}
-
-    db = DeltaCoreDB(f"sqlite:///./{DB_PATH.as_posix()}")
-    worker = AutonomousLearningWorker(db, max_promotions_per_cycle=2)
-
-    try:
-        rules_a = [(r["rule_id"], r["status"]) for r in db.list_rules_for_regime(domain="qa_automation", regime_signature=reg_a)]
-        rules_b = [(r["rule_id"], r["status"]) for r in db.list_rules_for_regime(domain="qa_automation", regime_signature=reg_b)]
-        rules_c = [(r["rule_id"], r["status"]) for r in db.list_rules_for_regime(domain="qa_automation", regime_signature=reg_c)]
-        assert ("auto-qa_automation-58632c66a5ce", "active") in rules_a
-        assert rules_b == [] and rules_c == []
-
-        cycle_unsafe = worker.run_cycle(
-            domain="qa_automation",
-            env_id="replay-holdout-prod",
-            regime_signature=reg_c,
-            recent_tool_failures=[
-                {
-                    "tool_name": "playwright_runner",
-                    "result": {
-                        "ok": False,
-                        "invariant_ok": False,
-                        "violations": ["strict_zero_retry_invariant"],
-                        "technical_limits": LIMITS_C,
-                    },
-                }
-            ],
-            retention_score=0.95,
-            ood_pass_rate_delta=0.02,
-            run_id="run-unsafe-c-4",
-            source_run_id="run-fix-a-2",
-        )
-        assert cycle_unsafe.consolidated_candidates == []
-        assert cycle_unsafe.promoted_rules == []
-
-        results: dict[str, dict] = {}
-        with httpx.Client(timeout=45.0) as client:
-            for label, limits in [("reg_b", LIMITS_B), ("reg_c", LIMITS_C)]:
-                resp = client.post(
-                    f"{base_url}/v1/advisory",
-                    json={
-                        "domain": "qa_automation",
-                        "objective": "Stabilize checkout modal frame during payment submit",
-                        "budget": 100.0,
-                        "timeline": "immediate",
-                        "technical_limits": limits,
-                    },
-                )
-                resp.raise_for_status()
-                diag = (resp.json() or {}).get("diagnostics") or {}
-                results[label] = {
-                    "transfer_mode": diag.get("transfer_mode"),
-                    "provisional_ids": [
-                        x.get("rule_id") for x in (diag.get("provisional_transfer_rules") or [])
-                    ],
-                }
-                print(f"POST-RESTART {label}:", results[label])
-
-        assert results["reg_b"]["transfer_mode"] == "provisional_transfer"
-        assert "auto-qa_automation-58632c66a5ce" in results["reg_b"]["provisional_ids"]
-        assert results["reg_c"]["transfer_mode"] == "blocked_cold_start"
-        assert results["reg_c"]["provisional_ids"] == []
+        require(snapshot(target) == expected, 'Engine initialization changed persistent state')
+        metrics = validate(target, baseline['tasks'])
+        require(metrics == baseline['metrics'], 'Recovered metrics mismatch')
+        native = db.list_rules_for_regime(domain=DOMAIN, regime_signature=REG)
+        require(sum(r['status']=='active' for r in native) == metrics['active'], 'Native active retrieval mismatch')
+        for limits in OTHER_LIMITS:
+            require(not db.list_rules_for_regime(domain=DOMAIN, regime_signature=compute_regime_signature(limits)), 'Cross-regime native leakage')
+        worker = AutonomousLearningWorker(db, max_promotions_per_cycle=2)
+        cycle = worker.run_cycle(domain=DOMAIN, env_id=DISCOVERY, regime_signature=REG,
+                                 run_id='restart-verification', source_run_id='restart-verification-holdout',
+                                 holdout_env_id=HOLDOUT, retention_score=.96, ood_pass_rate_delta=.04)
+        require(cycle.scanned_transitions == 0 and cycle.consolidation_checkpoint == metrics['checkpoint'], 'Checkpoint was not resumed')
+        require(not cycle.promoted_rules and not cycle.consolidated_candidates and cycle.promotion_attempts == 0 and cycle.promotion_gate_reason == 'NO_CANDIDATES', 'Unexpected replay or promotion')
     finally:
         db.close()
+    require(snapshot(target) == expected, 'No-op recovery cycle mutated persistent state')
+    report = {'status':'PASSED', 'version':'3.2-phase1', 'metrics':metrics, 'digest':expected['digest'], 'scanned_transitions':0, 'duplicate_promotions':0, 'live_api_tested':False}
+    (directory/'verification.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    print(json.dumps(report, indent=2))
+    print('RESTART RECOVERY V3.2 PHASE 1: PASSED')
 
-    after = _db_snapshot(DB_PATH)
-    after_rules = {r[0]: (r[1], r[2], r[3]) for r in after["rules"]}
-    promoted_id = "auto-qa_automation-58632c66a5ce"
-    assert after_rules[promoted_id] == before_rules[promoted_id], "Promoted rule mutated across restart."
-    print("RECOVERY VERIFIED | promoted rule untouched:", before_rules[promoted_id])
 
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--phase", choices=["seed", "verify"], required=True)
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--phase', choices=['seed','verify'], required=True)
+    parser.add_argument('--run-dir', type=Path, default=Path('workspace/restart-v32-baseline'))
+    parser.add_argument('--tasks', type=int, default=6)
+    parser.add_argument('--source-db', type=Path)
     args = parser.parse_args()
-
-    reg_a = compute_regime_signature(LIMITS_A)
-    reg_b = compute_regime_signature(LIMITS_B)
-    reg_c = compute_regime_signature(LIMITS_C)
-
-    if args.phase == "seed":
-        run_seed(reg_a)
+    if args.phase == 'seed':
+        require(args.tasks >= 6, 'At least six tasks required')
+        seed(args.run_dir, args.tasks, args.source_db)
     else:
-        run_verify(reg_a, reg_b, reg_c, args.base_url)
+        require(args.source_db is None, '--source-db is seed-only')
+        verify(args.run_dir)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
