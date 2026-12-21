@@ -53,3 +53,5 @@ workspace/restart-v32-*/
 
 # V3.2 crash recovery artifacts
 workspace/crash-v32-*/
+# V3.2 resilience benchmark workspaces
+workspace/resilience-v32-*/

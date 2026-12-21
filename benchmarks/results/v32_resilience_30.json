@@ -1,0 +1,26 @@
+{
+  "status": "PASSED",
+  "synthetic": true,
+  "tasks": 30,
+  "crash_cases": [
+    "archive/history",
+    "archive/status",
+    "archive/audit",
+    "archive/commit",
+    "reactivate/history",
+    "reactivate/status",
+    "reactivate/audit",
+    "reactivate/commit"
+  ],
+  "live_api_tested": false,
+  "physical_power_loss_tested": false,
+  "lifecycle": {
+    "cycles": 30,
+    "peak_operational": 2,
+    "history": 30,
+    "preserved_evidence": 91
+  },
+  "concurrent_admission": "PASS",
+  "archived_contradiction": "PASS",
+  "elapsed_seconds": 80.453
+}
