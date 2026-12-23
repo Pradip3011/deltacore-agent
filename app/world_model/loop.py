@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import math
 import copy
 import json
@@ -21,6 +22,7 @@ from app.world_model.contract import NAIVE_WORLD_MODEL_CODE
 from app.world_model.patcher import ModelPatcher, effective_code_length
 from app.world_model.symbolic_search import search_hypotheses
 from app.world_model.verifier import predict_with_model, verify_model_code
+from app.world_model.model_registry import ModelRegistry, ModelRegistryError
 
 
 def compute_hypothesis_hash(code: str) -> str:
@@ -113,6 +115,10 @@ class PredictionErrorController:
         symbolic_max_seconds: float = 20.0,
         llm_fallback_enabled: bool = True,
         semantic_domain: Mapping[str, str] | None = None,
+        model_registry: ModelRegistry | None = None,
+        legacy_model_path: str | Path | None = None,
+        legacy_model_version: int | None = None,
+        legacy_model_sha256: str | None = None,
     ) -> None:
         if max_patch_retries < 1:
             raise ValueError("max_patch_retries must be at least 1.")
@@ -144,9 +150,94 @@ class PredictionErrorController:
         self.mdl_refactor_interval = int(mdl_refactor_interval)
         self.sandbox_timeout_sec = float(sandbox_timeout_sec)
 
-        self.model_version = 1
-        self.model_code = initial_model_code
-        self.model_path = self._write_version(self.model_version, self.model_code)
+        self.registry = model_registry
+        self._persistence_blocked = False
+        self.recovery_diagnostics = {"mode": "ephemeral", "verified_transitions": 0}
+        legacy = (legacy_model_path, legacy_model_version, legacy_model_sha256)
+        if model_registry is None:
+            if any(v is not None for v in legacy):
+                raise ValueError("Legacy adoption requires a registry")
+            self.model_version = 1
+            self.model_code = initial_model_code
+            self.model_path = self._write_version(1, initial_model_code)
+        else:
+            if getattr(self.store, "db", None) is not model_registry.db or getattr(self.store, "env_id", None) != model_registry.env_id:
+                raise ModelRegistryError("Registry and transition store must share database and environment")
+            # Derived files are isolated even when environments share models_dir.
+            scope = hashlib.sha256(model_registry.env_id.encode("utf-8")).hexdigest()
+            self.models_dir = (self.models_dir / scope).resolve()
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            self._restore_model(initial_model_code, legacy)
+
+    def _verify_snapshot(self, code, snapshot):
+        history = list(snapshot.transitions)
+        if not self._history_domain_ok(history):
+            raise ModelRegistryError("Historical evidence outside semantic domain")
+        if history:
+            result = verify_model_code(code, copy.deepcopy(history), timeout_sec=self.sandbox_timeout_sec)
+            if not self._verified(result, len(history)):
+                raise ModelRegistryError("World model failed strict historical replay")
+        else:
+            # Empty history is a trusted bootstrap, not a learned model.
+            compile(code, "<world_model_bootstrap>", "exec")
+
+    def _assert_evidence_prefix(self, record, snapshot):
+        # Registry fingerprints raw stored rows, not just decoded transitions.
+        with self.registry.db.connection() as conn:
+            conn.execute("BEGIN")
+            current = self.registry._snapshot(conn)
+            rows = conn.execute("SELECT id,step_index,state_json,action,next_state_json,state_hash "
+                                "FROM state_transitions WHERE env_id=? ORDER BY step_index,id LIMIT ?",
+                                (self.registry.env_id, record.evidence_count)).fetchall()
+        digest = hashlib.sha256(json.dumps([dict(r) for r in rows], sort_keys=True,
+                                separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        if (current.digest != snapshot.digest or len(rows) != record.evidence_count
+                or digest != record.evidence_digest):
+            raise ModelRegistryError("Committed evidence prefix changed")
+
+    def _restore_model(self, initial_code, legacy):
+        registry = self.registry
+        record = registry.load()
+        snapshot = registry.snapshot()
+        if record is not None:
+            if any(v is not None for v in legacy):
+                raise ModelRegistryError("Legacy adoption cannot replace an active model")
+            self._assert_evidence_prefix(record, snapshot)
+            self._verify_snapshot(record.source, snapshot)
+            mode = "recovered"
+        else:
+            path, version, expected_hash = legacy
+            adopting = any(v is not None for v in legacy)
+            if adopting:
+                if path is None or type(version) is not int or version < 1 or not isinstance(expected_hash, str):
+                    raise ModelRegistryError("Explicit legacy path, version and SHA256 required")
+                raw = Path(path).read_bytes()
+                if hashlib.sha256(raw).hexdigest() != expected_hash.lower():
+                    raise ModelRegistryError("Legacy source hash mismatch")
+                code = raw.decode("utf-8")
+                mode = "legacy_adopted"
+            else:
+                if snapshot.count:
+                    raise ModelRegistryError("Existing evidence requires explicit legacy adoption")
+                code, version, mode = initial_code, 1, "initialized"
+            self._verify_snapshot(code, snapshot)
+            record = registry.activate(version=version, source=code, expected_version=None,
+                verified_snapshot=snapshot, verified_source_hash=registry.source_hash(code), legacy=adopting)
+        if registry.load() != record or registry.snapshot().digest != snapshot.digest:
+            raise ModelRegistryError("Model or evidence changed during recovery")
+        self.model_path = self._write_version(record.version, record.source)
+        self.model_version, self.model_code = record.version, record.source
+        self.recovery_diagnostics = {"mode": mode, "verified_transitions": snapshot.count,
+                                     "sha256": record.sha256}
+
+    def _assert_persistence_ready(self):
+        if self._persistence_blocked:
+            raise ModelRegistryError("Persistence failure requires controller recovery")
+        if self.registry is not None:
+            record = self.registry.load()
+            if record is None or record.version != self.model_version or record.source != self.model_code:
+                raise ModelRegistryError("Active model changed; controller recovery required")
+            self._assert_evidence_prefix(record, self.registry.snapshot())
 
     @property
     def semantic_domain(self) -> Mapping[str, str]:
@@ -165,7 +256,7 @@ class PredictionErrorController:
         candidate_path = (self.models_dir / f"world_model_v{safe_version}.py").resolve()
         if candidate_path.parent != self.models_dir:
             raise ValueError("Resolved model path escaped models_dir.")
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.models_dir, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="" if self.registry is not None else None, dir=self.models_dir, delete=False) as handle:
             temporary = Path(handle.name)
             try:
                 handle.write(code)
@@ -181,12 +272,25 @@ class PredictionErrorController:
             temporary.unlink(missing_ok=True)
         return candidate_path
 
-    def _commit_model(self, code: str) -> Path:
+    def _commit_model(self, code: str, verified_history=None) -> Path:
         version = self.model_version + 1
+        if self.registry is not None:
+            self._assert_persistence_ready()
+            snapshot = self.registry.snapshot()
+            if not snapshot.count or list(snapshot.transitions) != verified_history:
+                raise ModelRegistryError("Evidence changed before activation")
+            self._verify_snapshot(code, snapshot)
+            # SQLite commits first; files are recoverable artifacts. If writing
+            # fails, this instance cannot execute again until recovered.
+            self._persistence_blocked = True
+            self.registry.activate(version=version, source=code,
+                expected_version=self.model_version, verified_snapshot=snapshot,
+                verified_source_hash=self.registry.source_hash(code))
         path = self._write_version(version, code)
         self.model_version = version
         self.model_code = code
         self.model_path = path
+        self._persistence_blocked = False
         return self.model_path
 
     @staticmethod
@@ -210,7 +314,7 @@ class PredictionErrorController:
         )
         if not self._verified(result, len(transitions)):
             return False
-        self._commit_model(candidate)
+        self._commit_model(candidate, transitions)
         return True
 
     def run_active_learning(
@@ -241,6 +345,7 @@ class PredictionErrorController:
         from app.world_model.active_learning import ActiveLearner
         from dataclasses import asdict
 
+        self._assert_persistence_ready()
         if getattr(self, '_active_reconciliation_required', False):
             raise RuntimeError('Previous active execution requires reconciliation')
         if not all(callable(f) for f in (propose, authorize, execute)):
@@ -357,12 +462,13 @@ class PredictionErrorController:
             return finish('domain_violation')
         audit('commit_authorized', candidate_hash=compute_hypothesis_hash(candidate),
               verified_transitions=len(full_history))
-        self._commit_model(candidate)
+        self._commit_model(candidate, full_history)
         report['committed'] = True
         return finish('committed')
 
     async def step_and_learn(self, action: str) -> StepOutcome:
         """Predict via sandboxed world model, execute in env, and self-patch on mismatch."""
+        self._assert_persistence_ready()
         if getattr(self, "_active_reconciliation_required", False):
             raise RuntimeError("Previous active execution requires reconciliation")
         current_state = self.env.get_state()
@@ -452,7 +558,7 @@ class PredictionErrorController:
                 result = verify_model_code(search.code, transitions,
                                            timeout_sec=self.sandbox_timeout_sec)
                 if self._verified(result, len(transitions)):
-                    self._commit_model(search.code)
+                    self._commit_model(search.code, transitions)
                     # No provider call on a successful symbolic recovery, including MDL.
                     return StepOutcome(
                         action=action, predicted_state=predicted_state,
@@ -498,7 +604,7 @@ class PredictionErrorController:
                 timeout_sec=self.sandbox_timeout_sec,
             )
             if self._verified(result, len(transitions)):
-                self._commit_model(candidate_code)
+                self._commit_model(candidate_code, transitions)
                 refactored = False
                 if (
                     self.mdl_refactor_interval > 0

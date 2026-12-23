@@ -97,6 +97,16 @@ CREATE TABLE IF NOT EXISTS state_transitions (
 CREATE INDEX IF NOT EXISTS idx_transitions_env_step ON state_transitions (env_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_transitions_env_id ON state_transitions (env_id, id);
 
+-- V3.7.1: authoritative world-model registry; schema matches ModelRegistry.
+CREATE TABLE IF NOT EXISTS ewm_models_v371 (
+                env_id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>=1),
+                source TEXT NOT NULL, sha256 TEXT NOT NULL, contract TEXT NOT NULL,
+                evidence_digest TEXT NOT NULL, evidence_count INTEGER NOT NULL CHECK(evidence_count>=0),
+                created_at TEXT NOT NULL, PRIMARY KEY(env_id,version));
+
+CREATE TABLE IF NOT EXISTS ewm_active_v371 (
+                env_id TEXT PRIMARY KEY, version INTEGER NOT NULL CHECK(version>=1));
+
 CREATE TABLE IF NOT EXISTS consolidation_runs (
     consolidation_id TEXT PRIMARY KEY,
     domain TEXT NOT NULL,
